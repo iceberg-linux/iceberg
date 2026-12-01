@@ -1,0 +1,37 @@
+name: Validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python3 -m pip install --user pyyaml
+
+      - name: Static validation
+        run: python3 tests/validate.py
+
+      - name: Installer unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Shell syntax
+        run: |
+          find . -name '*.sh' -not -path './output/*' -print0 \
+            | xargs -0 -r -n1 bash -n
+          for script in rootfs/usr/bin/iceberg-* rootfs-live/usr/libexec/iceberg/autotest-install; do
+            bash -n "$script"
+          done
+
+      - name: Python syntax
+        run: python3 -m compileall -q installer tests

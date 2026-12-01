@@ -1,0 +1,68 @@
+name: Build images
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+  VERSION: "45"
+  BUILD_ID: ${{ github.sha }}
+  REVISION: ${{ github.sha }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: gnome
+            image: iceberg
+          - target: kde
+            image: iceberg-kde
+          - target: lxqt
+            image: iceberg-lxqt
+          - target: console
+            image: iceberg-console
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install podman
+        run: |
+          if ! command -v podman >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y podman
+          fi
+          podman --version
+
+      - name: Build ${{ matrix.target }}
+        run: |
+          podman build --target "${{ matrix.target }}" \
+            --build-arg VERSION="$VERSION" \
+            --build-arg BUILD_ID="$BUILD_ID" \
+            --build-arg REVISION="$REVISION" \
+            -t "localhost/${{ matrix.image }}:$VERSION" .
+
+      - name: Lint ${{ matrix.target }}
+        run: podman run --rm "localhost/${{ matrix.image }}:$VERSION" bootc container lint
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Push ${{ matrix.target }}
+        if: github.event_name != 'pull_request'
+        run: |
+          short="${BUILD_ID:0:12}"
+          podman tag "localhost/${{ matrix.image }}:$VERSION" "$REGISTRY/${{ matrix.image }}:$VERSION"
+          podman tag "localhost/${{ matrix.image }}:$VERSION" "$REGISTRY/${{ matrix.image }}:$VERSION-$short"
+          podman push "$REGISTRY/${{ matrix.image }}:$VERSION"
+          podman push "$REGISTRY/${{ matrix.image }}:$VERSION-$short"

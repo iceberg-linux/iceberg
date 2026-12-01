@@ -1,0 +1,112 @@
+# Development
+
+## Prerequisites
+
+- podman 5 or newer (rootless is sufficient for image builds and the ISO).
+- Python 3.10 or newer.
+- For the live ISO: `mksquashfs` (`squashfs-tools`), `xorriso`, `grub2-mkimage`,
+  `mtools`, `genisoimage`/`isoinfo` and `dosfstools`.
+- For QEMU tests: `qemu-system-x86_64`, KVM access, and OVMF firmware
+  (`edk2-ovmf`).
+
+## Building images
+
+```sh
+just build-gnome
+just build-kde
+just build-lxqt
+just build-console
+just build-live
+```
+
+Each variant is an independent stage in the `Containerfile` that derives from
+the shared `base` stage. Do not install desktop packages in `base`; keep the
+desktop stages isolated so the images cannot conflict.
+
+Build arguments:
+
+| Argument | Default | Purpose |
+| --- | --- | --- |
+| `FEDORA` | `45` | Fedora bootc base release |
+| `VERSION` | `45` | Iceberg version written to os-release |
+| `BUILD_ID` | `rolling` | Build identifier |
+| `REVISION` | `unknown` | Source revision |
+
+## Repository conventions
+
+- `build_files/*-packages.txt` contains one package or comps group per line.
+  Comments start with `#`.
+- `rootfs/` is copied into every installed variant.
+- `rootfs-gnome/`, `rootfs-kde/`, `rootfs-lxqt/` are per-desktop overlays.
+- `rootfs-live/` and `build_files/live/` are live-only.
+- Image-time scripts must be idempotent and must clean package caches.
+- Every image stage ends with `bootc container lint`.
+
+## Installer architecture
+
+`installer/iceberg_install.py` is the single source of truth. It is imported by:
+
+- the Calamares Python job (`installer/calamares/modules/iceberg-install/main.py`),
+- the `iceberg-install` CLI on the live image,
+- the unit tests.
+
+The installer:
+
+1. Validates firmware, free space and that the target is empty.
+2. Pulls the image before touching the disk.
+3. Prepares the Btrfs subvolumes and fstab.
+4. Runs `bootc install to-filesystem` and `bootc install finalize` inside one
+   privileged podman container, sharing a mount namespace.
+5. Writes hostname, timezone, locale, keyboard, user and password into the new
+   deployment through `bootc install mount`.
+
+Keep this flow. Splitting the bootc calls across namespaces can leave a target
+half-configured.
+
+## Static validation
+
+```sh
+python3 tests/validate.py
+```
+
+The validator checks for stale placeholders, missing `COPY` sources, YAML
+syntax, registry/image drift, os-release identity, shell/Python syntax, branding
+assets, desktop isolation and the Flathub descriptor.
+
+## Unit tests
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+The tests cover desktop normalization, validation rules, fstab generation,
+subvolume checks and generated bootc arguments. They do not require root,
+podman or a network.
+
+## Adding a package
+
+1. Add it to the correct `build_files/*-packages.txt`.
+2. Rebuild the affected variant.
+3. Run `bootc container lint` and `just test`.
+4. Note the change in the commit message and, for user-visible changes, in the
+   relevant documentation.
+
+## Adding a desktop
+
+1. Create `build_files/<name>-packages.txt` and
+   `build_files/desktop/<name>.sh`.
+2. Add a `FROM base AS <name>` stage to the `Containerfile`.
+3. Add the image reference to `DEFAULT_IMAGES` in `installer/iceberg_install.py`
+   and to `installer/calamares/modules/iceberg-install.conf`.
+4. Add the choice to `packagechooser_desktop.conf`.
+5. Extend `tests/validate.py` expectations and rebuild.
+
+## Commit style
+
+Use imperative, scoped messages, for example:
+
+```
+installer: reject targets smaller than 20 GiB
+kde: ship Breeze Dark defaults
+docs: document rollback recovery
+```

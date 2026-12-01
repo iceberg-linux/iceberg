@@ -1,0 +1,21 @@
+# GNOME desktop variant.
+@gnome-desktop
+gdm
+gnome-terminal
+nautilus
+gnome-software
+gnome-text-editor
+gnome-tweaks
+gnome-extensions-app
+gnome-disk-utility
+gnome-system-monitor
+gnome-calculator
+file-roller
+eog
+evince
+loupe
+firefox
+mesa-dri-drivers
+mesa-vulkan-drivers
+mesa-libGL
+mesa-libEGL

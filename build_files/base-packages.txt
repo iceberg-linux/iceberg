@@ -1,0 +1,78 @@
+# Iceberg Linux — shared package set (installed in the base stage).
+# Keep this list explicit and desktop-neutral.  Weak dependencies are enabled.
+
+# Shell, editors and administration
+bash-completion
+curl
+wget2
+wget
+vim-enhanced
+git
+rsync
+less
+tar
+xz
+unzip
+zstd
+pciutils
+usbutils
+htop
+tmux
+lsof
+man-db
+man-pages
+sudo
+polkit
+
+# Storage, encryption and bootc tooling
+btrfs-progs
+e2fsprogs
+xfsprogs
+dosfstools
+cryptsetup
+
+# Networking
+NetworkManager
+NetworkManager-wifi
+wpa_supplicant
+iw
+wireless-regdb
+firewalld
+openssh-clients
+
+# Time, power and hardware support
+chrony
+tlp
+zram-generator
+qemu-guest-agent
+linux-firmware
+alsa-sof-firmware
+alsa-utils
+
+# Audio
+pipewire
+pipewire-pulseaudio
+wireplumber
+
+# Bluetooth and printing
+bluez
+avahi
+cups
+cups-filters
+
+# Containers, applications and fonts
+podman
+skopeo
+distrobox
+flatpak
+fuse-overlayfs
+slirp4netns
+passt
+google-noto-sans-fonts
+google-noto-serif-fonts
+google-noto-emoji-fonts
+dejavu-sans-fonts
+
+# Desktop-neutral helpers
+xdg-user-dirs
+xdg-utils

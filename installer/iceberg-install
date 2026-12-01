@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Non-interactive Iceberg installer entry point.
+
+Usage:
+    sudo iceberg-install --config /path/to/install.json
+    sudo iceberg-install --config /path/to/install.json --dry-run
+
+The JSON schema is documented in docs/installation.md.  This command uses the
+same code path as the Calamares job, which is what makes automated QEMU tests
+meaningful.
+"""
+
+import os
+import sys
+
+# The live image installs the shared module in /usr/libexec/iceberg; running
+# from the source tree still works because the script's own directory is used
+# as a fallback.
+sys.path.insert(0, "/usr/libexec/iceberg")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from iceberg_install import main_cli  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main_cli())

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Apply an atomic Iceberg update.
+#
+# bootc stages the new image as a separate deployment.  The running system is
+# never modified in place; a reboot switches to the new deployment and the
+# previous one remains available for `iceberg-rollback`.
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo -- "$0" "$@"
+fi
+
+if ! command -v bootc >/dev/null 2>&1; then
+    echo "iceberg-update: bootc is not installed" >&2
+    exit 1
+fi
+
+# A staged deployment needs room for a second copy of the image.  Refuse early
+# with a clear message instead of failing halfway through a download.
+if [ -d /sysroot ]; then
+    available_kib="$(df -Pk /sysroot | awk 'NR == 2 { print $4 }')"
+    if [ -n "${available_kib}" ] && [ "${available_kib}" -lt 2097152 ]; then
+        echo "iceberg-update: at least 2 GiB free space is required on /sysroot." >&2
+        echo "iceberg-update: free space: $((available_kib / 1024)) MiB." >&2
+        echo "iceberg-update: remove unused images or files and try again." >&2
+        exit 1
+    fi
+fi
+
+echo "Checking for an Iceberg update..."
+if ! bootc upgrade --apply; then
+    cat >&2 <<'EOF'
+iceberg-update: the update did not complete.
+
+The current deployment is unchanged and still bootable.  Check the network and
+registry access, then retry.  If the download was interrupted, simply run
+`iceberg-update` again; bootc resumes with a fresh pull.
+EOF
+    exit 1
+fi
+
+echo
+echo "Update applied.  The system is rebooting into the new deployment now."
+echo
+echo "If the new deployment does not start, select the previous entry in the"
+echo "boot menu, or run \`iceberg-rollback\` from the old deployment."

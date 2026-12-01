@@ -1,0 +1,19 @@
+[Unit]
+Description=Iceberg automated installation test
+After=network-online.target
+Wants=network-online.target
+# The script exits immediately when no ICEBERG-AUTOTEST volume is present, so
+# this unit is safe on every live boot.  It is ordered before the graphical
+# session so the installer UI never races the automated run.
+Before=graphical.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/iceberg/autotest-install
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=3600
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

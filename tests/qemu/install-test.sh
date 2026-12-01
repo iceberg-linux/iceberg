@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Automated end-to-end install test.
+#
+# Boots the live ISO under UEFI, runs the non-interactive installer against a
+# scratch virtio disk, then boots the installed disk and verifies that it reaches
+# a login prompt and that iceberg-status works.
+#
+# Environment:
+#   DESKTOP=gnome|kde|lxqt|console   image to install (default lxqt)
+#   IMAGE=registry/repo:tag           image reference (default matches DESKTOP)
+#   REGISTRY=localhost:5000           start/use a local registry and push IMAGE
+#   TIMEOUT=1800                      install timeout in seconds
+set -euo pipefail
+
+source "$(dirname "$0")/lib.sh"
+
+require qemu-system-x86_64 qemu-img xorriso timeout
+prepare_work
+
+case "$DESKTOP" in
+    gnome)   DEFAULT_IMAGE="ghcr.io/iceberg-linux/iceberg:45" ;;
+    kde)     DEFAULT_IMAGE="ghcr.io/iceberg-linux/iceberg-kde:45" ;;
+    lxqt)    DEFAULT_IMAGE="ghcr.io/iceberg-linux/iceberg-lxqt:45" ;;
+    console) DEFAULT_IMAGE="ghcr.io/iceberg-linux/iceberg-console:45" ;;
+    *) die "unknown DESKTOP=$DESKTOP" ;;
+esac
+IMAGE="${IMAGE:-$DEFAULT_IMAGE}"
+
+GUEST_REGISTRY=""
+LOCAL_IMAGE=""
+if [ -n "$REGISTRY" ]; then
+    HOST_PORT="${REGISTRY##*:}"
+    GUEST_REGISTRY="10.0.2.2:${HOST_PORT}"
+    LOCAL_IMAGE="localhost/iceberg-${DESKTOP}:45"
+    say "starting local registry on port $HOST_PORT"
+    if ! podman container exists iceberg-test-registry; then
+        podman run -d --name iceberg-test-registry -p "${HOST_PORT}:5000" \
+            docker.io/library/registry:2 >/dev/null
+    else
+        podman start iceberg-test-registry >/dev/null
+    fi
+    for _ in $(seq 1 30); do
+        curl -fsS "http://localhost:${HOST_PORT}/v2/" >/dev/null 2>&1 && break
+        sleep 1
+    done
+    podman image exists "$LOCAL_IMAGE" \
+        || die "local image $LOCAL_IMAGE not found (run 'just build-${DESKTOP}')"
+    HOST_IMAGE="localhost:${HOST_PORT}/iceberg-${DESKTOP}:45"
+    GUEST_IMAGE="${GUEST_REGISTRY}/iceberg-${DESKTOP}:45"
+    say "pushing $LOCAL_IMAGE to $HOST_IMAGE"
+    podman tag "$LOCAL_IMAGE" "$HOST_IMAGE"
+    podman push --tls-verify=false "$HOST_IMAGE" >/dev/null
+    IMAGE="$GUEST_IMAGE"
+fi
+
+DISK="$WORK/install-${DESKTOP}.qcow2"
+if [ "${KEEP_DISK:-0}" != "1" ] || [ ! -f "$DISK" ]; then
+    rm -f "$DISK"
+    say "creating target disk $DISK"
+    qemu-img create -f qcow2 "$DISK" 40G >/dev/null
+fi
+
+INSTALL_LOG="$WORK/install-${DESKTOP}.log"
+CONFIG="$WORK/autotest-${DESKTOP}.json"
+cat > "$CONFIG" <<EOF
+{
+  "disk": "/dev/vda",
+  "registry": "${GUEST_REGISTRY}",
+  "root": "/mnt/target",
+  "desktop": "${DESKTOP}",
+  "image": "${IMAGE}",
+  "hostname": "${TEST_HOSTNAME}",
+  "timezone": "UTC",
+  "locale": "en_US.UTF-8",
+  "keyboard_layout": "us",
+  "username": "${TEST_USER}",
+  "fullname": "Iceberg Test User",
+  "password": "${TEST_PASSWORD}",
+  "groups": ["wheel"],
+  "extra_kargs": ["console=tty0", "console=ttyS0,115200"],
+  "skip_fetch_check": true
+}
+EOF
+SEED="$WORK/seed-${DESKTOP}.img"
+make_seed_image "$SEED" "$CONFIG"
+
+# Disk-backed container storage for the live session.  Pulling the selected
+# image into the RAM-backed live overlay would need several GB of RAM; a small
+# scratch virtio disk keeps the test realistic on ordinary hosts.
+SCRATCH="$WORK/scratch-${DESKTOP}.qcow2"
+rm -f "$SCRATCH"
+qemu-img create -f qcow2 "$SCRATCH" 20G >/dev/null
+
+say "installing $DESKTOP from $IMAGE over UEFI (timeout ${TIMEOUT:-1800}s)"
+set +e
+run_qemu_serial_file "$INSTALL_LOG" "${TIMEOUT:-1800}" \
+    -drive "file=$DISK,if=virtio,format=qcow2" \
+    -drive "file=$SEED,if=virtio,format=raw,readonly=on" \
+    -drive "file=$SCRATCH,if=virtio,format=qcow2" \
+    -cdrom "$ISO" \
+    -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+    -boot order=d
+rc=$?
+set -e
+
+if ! grep -q "ICEBERG-AUTOTEST: OK: installation finished" "$INSTALL_LOG"; then
+    echo "--- installer serial log (tail) ---" >&2
+    tail -n 80 "$INSTALL_LOG" >&2 || true
+    die "installation did not finish successfully (qemu exit $rc)"
+fi
+
+say "installation finished; booting the installed system"
+python3 "$(dirname "$0")/boot-installed.py" \
+    --disk "$DISK" \
+    --vars "$WORK/OVMF_VARS.fd" \
+    --code "$OVMF_CODE" \
+    --memory "$MEMORY" --cpus "$CPUS" \
+    --user "$TEST_USER" --password "$TEST_PASSWORD" \
+    --log "$WORK/boot-${DESKTOP}.log"
+
+say "PASS: $DESKTOP installed and booted"

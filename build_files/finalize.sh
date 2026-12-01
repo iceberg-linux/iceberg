@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Final image cleanup.  Runs as root at the very end of every variant.
+#
+# bootc treats /var as persistent state that is NOT part of the immutable
+# image: anything left here is copied into the deployment and can shadow
+# runtime-generated data.  Build-time package caches, logs and counters must
+# therefore be removed before the image is committed.  /run is a tmpfs at
+# boot, so its build residue is harmless but still cleaned for reproducibility.
+set -euo pipefail
+
+# Runtime-only state.
+rm -rf /run/* 2>/dev/null || true
+rm -rf /tmp/* 2>/dev/null || true
+
+# Package-manager and authentication build artefacts.
+rm -f /var/log/*.log /var/log/*.log.* 2>/dev/null || true
+rm -f /var/log/dnf*.log /var/log/hawkey.log /var/log/yum.log 2>/dev/null || true
+rm -f /var/lib/dnf/repos/*/countme 2>/dev/null || true
+rm -f /var/lib/authselect/checksum 2>/dev/null || true
+
+# Regenerable caches (fontconfig, libX11 compose, dnf, swcatalog, ...).
+rm -rf /var/cache/* 2>/dev/null || true
+
+# Empty transient directories that tmpfiles.d recreates at boot.
+rm -rf /var/tmp/* 2>/dev/null || true

@@ -1,0 +1,30 @@
+# Build artefacts
+output/
+*.iso
+*.qcow2
+*.raw
+*.img
+*.tar
+*.tar.gz
+*.tar.xz
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Editor and OS noise
+*.swp
+*~
+.DS_Store
+
+# Local test state
+tests/qemu/*.json
+tests/qemu/*.pid
+tests/qemu/*.log
+tests/qemu/*.qcow2
+
+# Local ISO build work directory (large, keep off tmpfs)
+.build-tmp/

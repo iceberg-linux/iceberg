@@ -1,0 +1,14 @@
+# KDE Plasma desktop variant.
+@kde-desktop
+sddm
+dolphin
+konsole
+kate
+ark
+discover
+plasma-print-manager
+firefox
+mesa-dri-drivers
+mesa-vulkan-drivers
+mesa-libGL
+mesa-libEGL

@@ -1,0 +1,7 @@
+Iceberg Linux is atomic. Updates are staged as a new deployment and can be
+rolled back at any time:
+
+  iceberg-update      check for and apply an update
+  iceberg-rollback    switch back to the previous deployment
+  iceberg-status      show the current and previous deployments
+

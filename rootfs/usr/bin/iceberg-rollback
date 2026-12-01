@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Switch back to the previous Iceberg deployment.
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo -- "$0" "$@"
+fi
+
+if ! command -v bootc >/dev/null 2>&1; then
+    echo "iceberg-rollback: bootc is not installed" >&2
+    exit 1
+fi
+
+echo "Current deployments:"
+bootc status || true
+echo
+if ! bootc rollback; then
+    cat >&2 <<'EOF'
+iceberg-rollback: rollback failed.
+
+This usually means there is no previous deployment.  The boot menu also lists
+older deployments; select one there if it is present.
+EOF
+    exit 1
+fi
+
+echo
+echo "Rollback staged.  Reboot to return to the previous deployment:"
+echo "    systemctl reboot"

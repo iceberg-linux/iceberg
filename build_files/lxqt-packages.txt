@@ -1,0 +1,12 @@
+# LXQt desktop variant, optimised for low-resource hardware.
+@lxqt-desktop
+sddm
+openbox
+breeze-icon-theme
+system-config-printer
+firefox
+featherpad
+lxqt-archiver
+mesa-dri-drivers
+mesa-libGL
+mesa-libEGL

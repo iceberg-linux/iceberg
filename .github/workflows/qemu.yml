@@ -1,0 +1,72 @@
+name: QEMU install and update
+
+# These jobs need hardware virtualization and are intentionally restricted to a
+# self-hosted runner labelled `kvm`.  GitHub-hosted runners do not reliably
+# expose /dev/kvm, so running there would silently skip the only tests that
+# prove the installed system boots.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * 1"
+
+jobs:
+  install:
+    runs-on: [self-hosted, linux, x64, kvm]
+    strategy:
+      fail-fast: false
+      matrix:
+        desktop: [gnome, kde, lxqt, console]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check KVM
+        run: |
+          test -w /dev/kvm || { echo "KVM is required for this job"; exit 1; }
+
+      - name: Build images
+        run: |
+          podman build --target live -t localhost/iceberg-live:45 .
+          podman build --target "${{ matrix.desktop }}" \
+            -t "localhost/iceberg-${{ matrix.desktop }}:45" .
+
+      - name: Build ISO
+        run: scripts/build-live-iso.sh
+
+      - name: Install and boot ${{ matrix.desktop }}
+        env:
+          DESKTOP: ${{ matrix.desktop }}
+          REGISTRY: localhost:5000
+        run: tests/qemu/install-test.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-${{ matrix.desktop }}-logs
+          path: tests/qemu/work/*.log
+          retention-days: 14
+
+  update:
+    runs-on: [self-hosted, linux, x64, kvm]
+    needs: install
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build images
+        run: |
+          podman build --target live -t localhost/iceberg-live:45 .
+          podman build --target lxqt -t localhost/iceberg-lxqt:45 .
+
+      - name: Build ISO
+        run: scripts/build-live-iso.sh
+
+      - name: Update and rollback
+        env:
+          DESKTOP: lxqt
+        run: tests/qemu/update-test.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-update-logs
+          path: tests/qemu/work/*.log
+          retention-days: 14

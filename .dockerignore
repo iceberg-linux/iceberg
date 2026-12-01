@@ -1,0 +1,15 @@
+.git
+.github
+output
+docs
+tests
+__pycache__
+*.pyc
+*.iso
+*.qcow2
+*.raw
+*.log
+README.md
+LICENSE
+Justfile
+config.toml

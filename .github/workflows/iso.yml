@@ -1,0 +1,48 @@
+name: Live ISO
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  iso:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            podman squashfs-tools xorriso mtools genisoimage \
+            grub2-common grub-efi-amd64-bin
+          # Fedora calls the tool grub2-mkimage; Debian/Ubuntu use grub-mkimage.
+          if ! command -v grub2-mkimage >/dev/null && command -v grub-mkimage >/dev/null; then
+            sudo ln -sf "$(command -v grub-mkimage)" /usr/local/bin/grub2-mkimage
+          fi
+
+      - name: Build live image
+        run: |
+          podman build --target live \
+            --build-arg VERSION=45 \
+            --build-arg BUILD_ID="${GITHUB_SHA:0:12}" \
+            --build-arg REVISION="$GITHUB_SHA" \
+            -t localhost/iceberg-live:45 .
+
+      - name: Lint live image
+        run: podman run --rm localhost/iceberg-live:45 bootc container lint
+
+      - name: Build ISO
+        run: scripts/build-live-iso.sh
+
+      - name: Checksum
+        run: sha256sum output/iceberg-live.iso | tee output/iceberg-live.iso.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iceberg-live-iso
+          path: |
+            output/iceberg-live.iso
+            output/iceberg-live.iso.sha256
+          retention-days: 14

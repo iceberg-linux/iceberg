@@ -1,0 +1,5 @@
+---
+type: "job"
+name: "iceberg-install"
+interface: "python"
+script: "main.py"
