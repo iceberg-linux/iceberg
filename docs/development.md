@@ -4,8 +4,8 @@
 
 - podman 5 or newer (rootless is sufficient for image builds and the ISO).
 - Python 3.10 or newer.
-- For the live ISO: `mksquashfs` (`squashfs-tools`), `xorriso`, `grub2-mkimage`,
-  `mtools`, `genisoimage`/`isoinfo` and `dosfstools`.
+- For the live ISO: `mksquashfs` (`squashfs-tools`), `xorriso`, `mtools`,
+  `genisoimage`/`isoinfo` and `dosfstools`.
 - For QEMU tests: `qemu-system-x86_64`, KVM access, and OVMF firmware
   (`edk2-ovmf`).
 
@@ -46,19 +46,23 @@ Build arguments:
 
 `installer/iceberg_install.py` is the single source of truth. It is imported by:
 
-- the Calamares Python job (`installer/calamares/modules/iceberg-install/main.py`),
+- the interactive `iceberg-tui` installer (`installer/iceberg_tui.py`),
 - the `iceberg-install` CLI on the live image,
 - the unit tests.
 
 The installer:
 
-1. Validates firmware, free space and that the target is empty.
-2. Pulls the image before touching the disk.
-3. Prepares the Btrfs subvolumes and fstab.
-4. Runs `bootc install to-filesystem` and `bootc install finalize` inside one
+1. Validates firmware, the selected disk, free space and that the target is empty.
+2. Pulls the image before touching the disk (with an anonymous-access preflight
+   for ghcr.io).
+3. Partitions the disk (GPT ESP + /boot + root), optionally creates and opens a
+   LUKS2 container, formats the filesystems and mounts them.
+4. Prepares the Btrfs subvolumes and fstab.
+5. Runs `bootc install to-filesystem` and `bootc install finalize` inside one
    privileged podman container, sharing a mount namespace.
-5. Writes hostname, timezone, locale, keyboard, user and password into the new
-   deployment through `bootc install mount`.
+6. Writes hostname, timezone, locale, keyboard, user and password into the new
+   deployment through `bootc install mount`; with LUKS it also writes crypttab,
+   enables the dracut `crypt` module and rebuilds the installed initramfs.
 
 Keep this flow. Splitting the bootc calls across namespaces can leave a target
 half-configured.
@@ -97,9 +101,8 @@ podman or a network.
    `build_files/desktop/<name>.sh`.
 2. Add a `FROM base AS <name>` stage to the `Containerfile`.
 3. Add the image reference to `DEFAULT_IMAGES` in `installer/iceberg_install.py`
-   and to `installer/calamares/modules/iceberg-install.conf`.
-4. Add the choice to `packagechooser_desktop.conf`.
-5. Extend `tests/validate.py` expectations and rebuild.
+   and to `EDITIONS` in `installer/iceberg_tui.py`.
+4. Extend `tests/validate.py` expectations and rebuild.
 
 ## Commit style
 

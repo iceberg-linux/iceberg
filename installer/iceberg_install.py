@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Iceberg Linux installer core.
 
-This module is shared by the Calamares job and by the non-interactive
-``iceberg-install`` command used in automated tests.  It intentionally depends
-only on the Python standard library so it can run inside the live image, inside
-Calamares, and on a normal Fedora host.
+This module is shared by the interactive ``iceberg-tui`` installer and by the
+non-interactive ``iceberg-install`` command used in automated tests.  It
+intentionally depends only on the Python standard library so it can run inside
+the live image and on a normal Fedora host.
 
 The installer never edits the running live system.  It prepares the target
-filesystem, asks bootc to install the selected image into it, and mutates the
-new deployment through ``bootc install mount``.
+filesystem (optionally with LUKS2 encryption), asks bootc to install the
+selected image into it, and mutates the new deployment through
+``bootc install mount``.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -50,6 +52,12 @@ SUBVOLUMES = (
 
 BTRFS_OPTIONS = "noatime,compress=zstd:1"
 MIN_ROOT_BYTES = 20 * 1024**3
+
+SUPPORTED_FILESYSTEMS = ("btrfs", "ext4", "xfs")
+ENCRYPTION_NAME = "iceberg-root"
+ESP_SIZE_MIB = 1024
+BOOT_SIZE_MIB = 1024
+DEFAULT_TARGET = "/mnt/target"
 
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 HOSTNAME_RE = re.compile(
@@ -157,12 +165,12 @@ def is_mount(path: str) -> bool:
 
 
 def normalize_desktop(value: Any, images: Mapping[str, str]) -> str:
-    """Turn Calamares' packagechooser value into a known desktop id."""
+    """Normalize a configured desktop identifier into a known image id."""
     if isinstance(value, (list, tuple)):
         value = value[0] if value else None
     if isinstance(value, str):
-        # Calamares has historically returned "gnome" and, in some versions,
-        # "gnome,console".  Accept the first non-empty token.
+        # Configuration files and older clients may pass a comma-separated
+        # value.  Accept the first non-empty token.
         value = next((part.strip() for part in value.split(",") if part.strip()), None)
     if not value:
         value = "gnome"
@@ -266,11 +274,206 @@ def rootflags_for(root: Mount, btrfs: bool) -> str | None:
     return f"subvol=@root,{BTRFS_OPTIONS}"
 
 
+@dataclass(frozen=True)
+class PartitionResult:
+    root_device: str
+    boot_device: str
+    efi_device: str
+    luks_uuid: str | None = None
+
+
+def partition_path(disk: str, number: int) -> str:
+    """Return the kernel device path for a partition.
+
+    ``/dev/vda`` -> ``/dev/vda1``, ``/dev/nvme0n1`` -> ``/dev/nvme0n1p1``.
+    """
+    disk = disk.rstrip("/")
+    if not disk:
+        raise InstallError("The installation disk path is empty.")
+    if disk[-1].isdigit():
+        return f"{disk}p{number}"
+    return f"{disk}{number}"
+
+
+def _mounted_sources() -> set[str]:
+    sources: set[str] = set()
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    _pre, post = line.split(" - ", 1)
+                except ValueError:
+                    continue
+                fields = post.split()
+                if len(fields) >= 2:
+                    sources.add(os.path.realpath(fields[1]))
+    except OSError:
+        pass
+    return sources
+
+
+def disk_in_use(disk: str) -> bool:
+    """True when the disk or any of its partitions is mounted or used as swap."""
+    mounted = _mounted_sources()
+    try:
+        proc = run(
+            ["lsblk", "--json", "--output", "PATH,MOUNTPOINTS", disk],
+            capture=True,
+        )
+        data = json.loads(proc.stdout or "{}")
+    except (InstallError, json.JSONDecodeError):
+        return True
+
+    def walk(device: Mapping[str, Any]) -> bool:
+        if device.get("mountpoints"):
+            return True
+        path = os.path.realpath(str(device.get("path", "")))
+        if path and path in mounted:
+            return True
+        return any(walk(child) for child in device.get("children") or [])
+
+    return any(walk(device) for device in data.get("blockdevices") or [])
+
+
+def validate_install_disk(disk: str) -> str:
+    disk = (disk or "").strip()
+    if not disk.startswith("/dev/"):
+        raise InstallError(f"The installation disk must be a /dev path, not '{disk}'.")
+    if not os.path.exists(disk):
+        raise InstallError(f"The installation disk {disk} does not exist.")
+    if not stat.S_ISBLK(os.stat(disk).st_mode):
+        raise InstallError(f"{disk} is not a block device.")
+    if os.path.realpath(disk) in _mounted_sources():
+        raise InstallError(
+            f"{disk} is currently mounted. Choose a different disk or unmount it first."
+        )
+    if disk_in_use(disk):
+        raise InstallError(
+            f"{disk} has mounted partitions. Unmount them before installing."
+        )
+    try:
+        size = int(run(["blockdev", "--getsize64", disk], capture=True).stdout.strip())
+    except (InstallError, ValueError):
+        size = 0
+    if size and size < MIN_ROOT_BYTES:
+        raise InstallError(
+            f"{disk} is too small ({size / 1024**3:.1f} GiB). "
+            f"Iceberg needs at least {MIN_ROOT_BYTES // 1024**3} GiB."
+        )
+    return disk
+
+
+def crypttab_line(luks_uuid: str, name: str = ENCRYPTION_NAME) -> str:
+    return f"{name} UUID={luks_uuid} none luks,discard"
+
+
+def _write_passphrase(passphrase: str) -> str:
+    fd, path = tempfile.mkstemp(prefix="iceberg-luks-", dir="/run")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(passphrase)
+            if not passphrase.endswith("\n"):
+                handle.write("\n")
+    except BaseException:
+        os.unlink(path)
+        raise
+    return path
+
+
+def partition_disk(cfg: "InstallConfig") -> PartitionResult:
+    """Partition, optionally encrypt, format and mount the target disk.
+
+    The layout is a 1 GiB ESP, a 1 GiB ext4 /boot and a root partition that
+    fills the rest.  With ``encrypt`` the root partition is a LUKS2 container
+    and the filesystem lives on ``/dev/mapper/iceberg-root``.
+    """
+    disk = validate_install_disk(cfg.disk)
+    filesystem = cfg.filesystem
+    if filesystem not in SUPPORTED_FILESYSTEMS:
+        raise InstallError(f"Unsupported filesystem '{filesystem}'.")
+
+    esp_end = 1 + ESP_SIZE_MIB
+    boot_end = esp_end + BOOT_SIZE_MIB
+    root_type = filesystem
+
+    log(f"Partitioning {disk}: ESP {ESP_SIZE_MIB} MiB, /boot {BOOT_SIZE_MIB} MiB, root {filesystem}")
+    run(["wipefs", "-a", disk], check=False)
+    run(["parted", "-s", disk, "mklabel", "gpt"])
+    run(["parted", "-s", disk, "mkpart", "ESP", "fat32", "1MiB", f"{esp_end}MiB"])
+    run(["parted", "-s", disk, "set", "1", "esp", "on"])
+    run(["parted", "-s", disk, "mkpart", "boot", "ext4", f"{esp_end}MiB", f"{boot_end}MiB"])
+    run(["parted", "-s", disk, "mkpart", "root", root_type, f"{boot_end}MiB", "100%"])
+    run(["udevadm", "settle"], check=False)
+
+    efi_dev = partition_path(disk, 1)
+    boot_dev = partition_path(disk, 2)
+    root_part = partition_path(disk, 3)
+    for device in (efi_dev, boot_dev, root_part):
+        for _ in range(40):
+            if os.path.exists(device):
+                break
+            time.sleep(0.25)
+        else:
+            raise InstallError(f"Partition device {device} did not appear.")
+
+    run(["mkfs.fat", "-F32", "-n", "ICEBERG-ESP", efi_dev])
+    run(["mkfs.ext4", "-F", "-L", "ICEBERG-BOOT", boot_dev])
+
+    luks_uuid: str | None = None
+    root_dev = root_part
+    passfile: str | None = None
+    try:
+        if cfg.encrypt:
+            passfile = _write_passphrase(cfg.luks_passphrase)
+            run(
+                [
+                    "cryptsetup", "luksFormat", "--type", "luks2",
+                    "--cipher", "aes-xts-plain64", "--key-size", "512",
+                    "--pbkdf", "argon2id", "--batch-mode",
+                    "--key-file", passfile, root_part,
+                ]
+            )
+            run(["cryptsetup", "open", "--key-file", passfile, root_part, cfg.luks_name])
+            luks_uuid = run(
+                ["cryptsetup", "luksUUID", root_part], capture=True
+            ).stdout.strip()
+            root_dev = f"/dev/mapper/{cfg.luks_name}"
+    finally:
+        if passfile:
+            try:
+                os.unlink(passfile)
+            except OSError:
+                pass
+
+    if filesystem == "btrfs":
+        run(["mkfs.btrfs", "-f", "-L", "ICEBERG-ROOT", root_dev])
+    elif filesystem == "ext4":
+        run(["mkfs.ext4", "-F", "-L", "ICEBERG-ROOT", root_dev])
+    else:
+        run(["mkfs.xfs", "-f", "-L", "ICEBERG-ROOT", root_dev])
+
+    os.makedirs(cfg.root, exist_ok=True)
+    run(["mount", root_dev, cfg.root])
+    os.makedirs(os.path.join(cfg.root, "boot"), exist_ok=True)
+    run(["mount", boot_dev, os.path.join(cfg.root, "boot")])
+    os.makedirs(os.path.join(cfg.root, "boot/efi"), exist_ok=True)
+    run(["mount", efi_dev, os.path.join(cfg.root, "boot/efi")])
+
+    return PartitionResult(
+        root_device=root_dev,
+        boot_device=boot_dev,
+        efi_device=efi_dev,
+        luks_uuid=luks_uuid,
+    )
+
+
 def _umount(path: str) -> None:
     if not is_mount(path):
         return
-    # Calamares may mount extra filesystems below the target root (for example
-    # a btrfs @home subvolume at /home).  A plain umount would fail on those
+    # A previous installer or test harness may have mounted extra filesystems
+    # below the target root (for example a btrfs @home subvolume at /home).  A
+    # plain umount would fail on those
     # nested mounts, so unmount the whole tree.
     proc = subprocess.run(
         ["umount", "-R", path],
@@ -323,7 +526,7 @@ def prepare_btrfs_layout(root: str, boot: Mount | None, efi: Mount | None) -> No
     os.makedirs(root, exist_ok=True)
     run(["mount", "-t", "btrfs", "-o", f"subvol=@root,{BTRFS_OPTIONS}", root_mount.source, root])
 
-    # Remount the boot filesystems that Calamares prepared.
+    # Remount the boot filesystems that the partitioner prepared.
     if boot is not None:
         os.makedirs(boot_path, exist_ok=True)
         run(["mount", boot.spec, boot_path])
@@ -372,14 +575,70 @@ def prepare_layout(root: str) -> tuple[Mount, Mount | None, Mount | None, bool, 
     return root_mount, boot, efi, btrfs, lines
 
 
-def pull_image(image: str, retries: int = 3) -> None:
+def pull_image(image: str, retries: int = 2) -> None:
+    """Download the target image, with actionable diagnostics on failure.
+
+    Public Iceberg images must be pullable anonymously.  For ghcr.io we verify
+    that with ``skopeo inspect --no-creds`` before asking podman for the image,
+    so a missing package or a wrong tag produces an explanation instead of a
+    bare "403 Forbidden".  Registries other than ghcr.io are not preflighted:
+    they may legitimately require credentials or plain HTTP.
+    """
+    if image.startswith("ghcr.io/"):
+        log(f"Checking anonymous access to {image}")
+        try:
+            run(
+                ["skopeo", "inspect", "--no-creds", "--retry-times", "1", f"docker://{image}"],
+                capture=True,
+            )
+        except InstallError as exc:
+            detail = str(exc)
+            lowered = detail.lower()
+            if any(token in lowered for token in ("403", "denied", "unauthorized", "forbidden")):
+                raise InstallError(
+                    f"The registry denied anonymous access to {image}.\n\n"
+                    "Iceberg images are public and do not require GitHub credentials.\n"
+                    "This usually means the image tag has not been published yet, or\n"
+                    "the image name/tag is wrong.  Check it with:\n"
+                    f"  skopeo inspect --no-creds docker://{image}\n\n"
+                    f"Registry response:\n{detail}"
+                ) from exc
+            if any(token in lowered for token in ("manifest unknown", "not found", "name unknown")):
+                raise InstallError(
+                    f"The image {image} does not exist or the tag is missing.\n"
+                    f"Check the edition and tag with:\n"
+                    f"  skopeo inspect --no-creds docker://{image}\n\n"
+                    f"Registry response:\n{detail}"
+                ) from exc
+            raise InstallError(
+                f"Could not reach the registry for {image}.\n"
+                "Check the network connection and DNS, then retry.\n\n"
+                f"Registry response:\n{detail}"
+            ) from exc
+
     log(f"Pulling {image}")
-    run(["podman", "pull", image], retries=retries, retry_delay=3.0)
+    try:
+        run(["podman", "pull", image], retries=retries, retry_delay=3.0)
+    except InstallError as exc:
+        if "no space left" in str(exc).lower():
+            raise InstallError(
+                "The live session ran out of space while downloading the image.\n\n"
+                "The live root is RAM-backed, so the download needs several\n"
+                "gigabytes of free memory even though the target disk is large.\n"
+                "Boot the live medium with more memory (6-8 GiB is recommended)\n"
+                "and retry.  The installer has not modified the target disk.\n\n"
+                f"{exc}"
+            ) from exc
+        raise
     run(["podman", "image", "exists", image])
 
 
 def _finalize_script(
-    cfg: "InstallConfig", fstab: list[str], root_spec: str, btrfs: bool
+    cfg: "InstallConfig",
+    fstab: list[str],
+    root_spec: str,
+    btrfs: bool,
+    luks_uuid: str | None = None,
 ) -> str:
     """Generate the shell script executed inside the installed image.
 
@@ -396,13 +655,14 @@ def _finalize_script(
     fullname = cfg.fullname or cfg.username
     groups = ",".join(cfg.groups) if cfg.groups else "wheel"
 
-    # The password is written to a separate 0600 file in the bind-mounted state
-    # directory, never into argv or the generated script.
+    # The account password is hashed on the live system and written to a
+    # separate 0600 file in the bind-mounted state directory, never into argv
+    # or the generated script.
     script = f"""#!/usr/bin/env bash
 set -euo pipefail
 
 ROOT=/target
-MNT=/mnt/iceberg-installed
+MNT=/var/mnt/iceberg-installed
 USER={e(cfg.username)}
 FULLNAME={e(fullname)}
 HOSTNAME={e(cfg.hostname)}
@@ -410,12 +670,14 @@ LOCALE={e(locale)}
 TZ={e(timezone)}
 KBD_LAYOUT={e(keyboard_layout)}
 KBD_VARIANT={e(keyboard_variant)}
-GROUPS={e(groups)}
+USER_GROUPS={e(groups)}
 FSTAB={e(fstab_text)}
-PASSWORD_FILE=/run/iceberg/password
+PASSWORD_HASH_FILE=/run/iceberg/password-hash
 ROOT_SPEC={e(root_spec)}
 BTRFS={1 if btrfs else 0}
 BTRFS_OPTIONS={e(BTRFS_OPTIONS)}
+LUKS_UUID={e(luks_uuid or "")}
+LUKS_NAME={e(cfg.luks_name)}
 
 cleanup() {{
     if mountpoint -q "$MNT"; then
@@ -484,6 +746,20 @@ fi
 printf '%s' "$FSTAB" > "$MNT/etc/fstab"
 chmod 0644 "$MNT/etc/fstab"
 
+# --- encryption -------------------------------------------------------------
+# The initramfs must know how to unlock the root device before it can mount
+# it.  Write crypttab into the deployment, force the crypt dracut module, and
+# rebuild the initramfs inside the target (the live initramfs is irrelevant).
+if [ -n "$LUKS_UUID" ]; then
+    printf '%s UUID=%s none luks,discard\\n' "$LUKS_NAME" "$LUKS_UUID" > "$MNT/etc/crypttab"
+    chmod 0600 "$MNT/etc/crypttab"
+    install -d -m 0755 "$MNT/etc/dracut.conf.d"
+    cat > "$MNT/etc/dracut.conf.d/90-iceberg-crypt.conf" <<'DRACUT'
+# Iceberg: encrypted root support (installed by the installer).
+add_dracutmodules+=" crypt "
+DRACUT
+fi
+
 # --- home subvolume ---------------------------------------------------------
 # /home is a symlink to /var/home, and the deployment's /var is the shared
 # stateroot var.  Mount @home over /var/home so the user's files live on their
@@ -495,7 +771,7 @@ fi
 
 # --- user -------------------------------------------------------------------
 if ! grep -q "^$USER:" "$MNT/etc/passwd"; then
-    useradd --root "$MNT" -M -s /bin/bash -c "$FULLNAME" -G "$GROUPS" "$USER"
+    useradd --root "$MNT" -M -s /bin/bash -c "$FULLNAME" -G "$USER_GROUPS" "$USER"
 fi
 USER_LINE="$(grep "^$USER:" "$MNT/etc/passwd" | head -n1)"
 UID_NUM="$(printf '%s' "$USER_LINE" | cut -d: -f3)"
@@ -517,13 +793,48 @@ if [ -d "$MNT/etc/skel" ]; then
     chmod 0700 "$HOME_BASE/$USER"
 fi
 
-if [ -s "$PASSWORD_FILE" ]; then
-    printf '%s:%s\\n' "$USER" "$(cat "$PASSWORD_FILE")" | chpasswd --root "$MNT"
+if [ -s "$PASSWORD_HASH_FILE" ]; then
+    # usermod writes the pre-hashed field directly, so the deployment's PAM
+    # stack cannot reject a password that already passed the live check.
+    if ! usermod --root "$MNT" --password "$(cat "$PASSWORD_HASH_FILE")" "$USER"; then
+        echo "iceberg-install: could not set the account password in the installed system" >&2
+        exit 1
+    fi
 fi
 passwd -R "$MNT" -l root >/dev/null 2>&1 || true
 
 # --- machine identity and final checks --------------------------------------
 systemd-machine-id-setup --root="$MNT" >/dev/null 2>&1 || true
+
+if [ -n "$LUKS_UUID" ]; then
+    declare -a BINDS=()
+    for d in proc sys dev; do
+        if ! mountpoint -q "$MNT/$d"; then
+            mount --rbind "/$d" "$MNT/$d"
+            BINDS+=("$MNT/$d")
+        fi
+    done
+    if [ -x "$MNT/usr/bin/dracut" ]; then
+        KVER="$(ls "$MNT/usr/lib/modules" | sort -V | tail -n1)"
+        if [ -z "$KVER" ]; then
+            echo "iceberg-install: no kernel found in the target image" >&2
+            exit 1
+        fi
+        # bootc stores the initramfs next to the kernel under /usr/lib/modules,
+        # not in /boot.  Pass the image path and kernel version explicitly and
+        # keep the initramfs generic (host-only would bake in the live machine).
+        chroot "$MNT" /usr/bin/dracut --force --no-hostonly --add crypt \
+            "/usr/lib/modules/$KVER/initramfs.img" "$KVER"
+        test -s "$MNT/usr/lib/modules/$KVER/initramfs.img"
+    else
+        echo "iceberg-install: dracut not found in the target image" >&2
+        exit 1
+    fi
+    for m in "${{BINDS[@]}}"; do
+        umount -R "$m" || true
+    done
+fi
+
 bootc install finalize "$ROOT"
 sync
 """
@@ -565,6 +876,9 @@ def _bootc_install_args(
     root_mount: Mount,
     boot: Mount | None,
     btrfs: bool,
+    *,
+    root_spec: str | None = None,
+    luks_uuid: str | None = None,
 ) -> list[str]:
     args = [
         "bootc",
@@ -574,7 +888,7 @@ def _bootc_install_args(
         "--target-imgref",
         cfg.image,
         "--root-mount-spec",
-        root_mount.spec,
+        root_spec or root_mount.spec,
         "--stateroot",
         "default",
         # The finalize script mounts the deployment, mutates it (users, locale,
@@ -587,6 +901,13 @@ def _bootc_install_args(
     flags = rootflags_for(root_mount, btrfs)
     if flags:
         args.extend(["--karg", f"rootflags={flags}"])
+    if luks_uuid:
+        # dracut unlocks the LUKS container early; root= then points at the
+        # mapper device (see --root-mount-spec above).  rd.luks.name pins the
+        # mapper name to the crypttab name so root=/dev/mapper/iceberg-root
+        # resolves even if the initramfs does not run the crypttab generator.
+        args.extend(["--karg", f"rd.luks.uuid={luks_uuid}"])
+        args.extend(["--karg", f"rd.luks.name={luks_uuid}={cfg.luks_name}"])
     for karg in cfg.extra_kargs:
         args.extend(["--karg", karg])
     if cfg.skip_fetch_check:
@@ -611,45 +932,14 @@ class InstallConfig:
     extra_kargs: list[str] = field(default_factory=list)
     skip_fetch_check: bool = False
     allow_bios: bool = False
-
-    @classmethod
-    def from_calamares(cls, gs: Any, job_config: Mapping[str, Any]) -> "InstallConfig":
-        images = dict(DEFAULT_IMAGES)
-        images.update(job_config.get("images") or {})
-        desktop = normalize_desktop(gs.value("packagechooser_desktop"), images)
-
-        locale_conf = gs.value("localeConf") or {}
-        if not isinstance(locale_conf, Mapping):
-            locale_conf = {}
-        locale = validate_locale(str(locale_conf.get("LANG", "en_US.UTF-8")))
-
-        region = str(gs.value("locationRegion") or "UTC")
-        zone = str(gs.value("locationZone") or "")
-        timezone = "UTC" if not zone else validate_timezone(region, zone)
-
-        groups_value = gs.value("groups")
-        if isinstance(groups_value, (list, tuple)):
-            groups = [str(g) for g in groups_value]
-        else:
-            groups = ["wheel"]
-
-        return cls(
-            root=str(gs.value("rootMountPoint") or ""),
-            image=images[desktop],
-            desktop=desktop,
-            hostname=validate_hostname(str(gs.value("hostname") or "iceberg")),
-            timezone=timezone,
-            locale=locale,
-            keyboard_layout=str(gs.value("keyboardLayout") or "us"),
-            keyboard_variant=str(gs.value("keyboardVariant") or ""),
-            username=validate_username(str(gs.value("username") or "")),
-            fullname=str(gs.value("fullName") or ""),
-            password=str(gs.value("password") or ""),
-            groups=groups,
-            extra_kargs=list(job_config.get("extra_kargs") or []),
-            skip_fetch_check=bool(job_config.get("skip_fetch_check", False)),
-            allow_bios=bool(job_config.get("allow_bios", False)),
-        )
+    # When ``disk`` is set the installer partitions and formats the disk
+    # itself.  When it is empty, ``root`` must already be a mounted target
+    # (used by external tooling and by the legacy QEMU harness).
+    disk: str = ""
+    filesystem: str = "btrfs"
+    encrypt: bool = False
+    luks_passphrase: str = ""
+    luks_name: str = ENCRYPTION_NAME
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "InstallConfig":
@@ -662,8 +952,24 @@ class InstallConfig:
             if len(parts) != 2:
                 raise InstallError(f"The timezone '{timezone}' is invalid.")
             timezone = validate_timezone(parts[0], parts[1])
+        filesystem = str(data.get("filesystem") or "btrfs").lower()
+        if filesystem not in SUPPORTED_FILESYSTEMS:
+            raise InstallError(
+                f"Unsupported filesystem '{filesystem}'. "
+                f"Choose one of: {', '.join(SUPPORTED_FILESYSTEMS)}."
+            )
+        disk = str(data.get("disk") or "").strip()
+        root = str(data.get("root") or "").strip()
+        if not disk and not root:
+            raise InstallError("Either 'disk' or a mounted 'root' is required.")
+        encrypt = bool(data.get("encrypt", False))
+        luks_passphrase = str(data.get("luks_passphrase") or "")
+        if encrypt and len(luks_passphrase) < 8:
+            raise InstallError(
+                "Disk encryption requires a LUKS passphrase of at least 8 characters."
+            )
         return cls(
-            root=str(data["root"]),
+            root=root,
             image=str(data.get("image") or images[desktop]),
             desktop=desktop,
             hostname=validate_hostname(str(data.get("hostname") or "iceberg")),
@@ -678,6 +984,10 @@ class InstallConfig:
             extra_kargs=list(data.get("extra_kargs") or []),
             skip_fetch_check=bool(data.get("skip_fetch_check", False)),
             allow_bios=bool(data.get("allow_bios", False)),
+            disk=disk,
+            filesystem=filesystem,
+            encrypt=encrypt,
+            luks_passphrase=luks_passphrase,
         )
 
 
@@ -723,6 +1033,66 @@ def _check_target_empty(root: str) -> None:
             )
 
 
+def _validate_account_password(username: str, password: str) -> None:
+    """Apply the target's password policy before touching the disk.
+
+    The account is created inside the installed image, where PAM runs
+    libpwquality.  Rejecting a weak password there would happen after the
+    multi-gigabyte download and after the target had been formatted.  Run the
+    same check on the live system first; ``pwscore`` is part of the live image
+    and reads the candidate password from standard input.
+    """
+    if len(password) < 8:
+        raise InstallError("The password must be at least 8 characters long.")
+    pwscore = shutil.which("pwscore") or "/usr/sbin/pwscore"
+    if not os.path.exists(pwscore):
+        return
+    proc = subprocess.run(
+        [pwscore, username],
+        input=password + "\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise InstallError(
+            "The system rejected the account password. Choose a stronger one "
+            "(8 characters or more, not containing the user name).\n"
+            + (detail or "")
+        )
+
+
+def _hash_account_password(password: str) -> str:
+    """Hash the account password for the installed system's shadow file.
+
+    The target deployment runs ``chpasswd`` inside an ostree-managed ``/etc``;
+    its PAM stack may refuse a password change (``pam_chauthtok() failed``)
+    even for a valid password.  Hash the password on the live system instead
+    and write the resulting field with ``usermod --password``, which does not
+    go through PAM.  The password policy has already been enforced by
+    :func:`_validate_account_password`.
+    """
+    openssl = shutil.which("openssl") or "/usr/sbin/openssl"
+    if not os.path.exists(openssl):
+        raise InstallError("openssl is required to set the account password.")
+    proc = subprocess.run(
+        [openssl, "passwd", "-6", "-stdin"],
+        input=password + "\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    digest = proc.stdout.strip()
+    if proc.returncode != 0 or not digest.startswith("$6$"):
+        detail = (proc.stderr or proc.stdout).strip()
+        raise InstallError(
+            "Could not hash the account password."
+            + (f"\n{detail}" if detail else "")
+        )
+    return digest
+
+
 def install(
     cfg: InstallConfig,
     *,
@@ -732,14 +1102,28 @@ def install(
     progress = progress or (lambda _value: None)
 
     _check_platform(cfg)
-    if not cfg.root:
-        raise InstallError("No target root mount point was provided.")
     if not cfg.username:
         raise InstallError("A user account is required.")
     if not cfg.password:
         raise InstallError("A password is required for the user account.")
-    _check_disk_space(cfg.root)
-    _check_target_empty(cfg.root)
+    _validate_account_password(cfg.username, cfg.password)
+    # Hash early: a hashing failure must not happen after the target disk has
+    # already been partitioned.
+    password_hash = _hash_account_password(cfg.password)
+    if not cfg.disk and not cfg.root:
+        raise InstallError("No installation disk or mounted target was provided.")
+    if cfg.encrypt and len(cfg.luks_passphrase) < 8:
+        raise InstallError(
+            "Disk encryption requires a LUKS passphrase of at least 8 characters."
+        )
+
+    # Validate the disk before downloading anything.  Nothing is written until
+    # the image is in the local store, so a network failure cannot leave a
+    # half-partitioned disk behind.
+    if cfg.disk:
+        validate_install_disk(cfg.disk)
+        if not cfg.root:
+            cfg.root = DEFAULT_TARGET
 
     progress(0.05)
     log(f"Installing {cfg.desktop} from {cfg.image}")
@@ -749,7 +1133,14 @@ def install(
     pull_image(cfg.image)
     progress(0.20)
 
+    partitions: PartitionResult | None = None
+    if cfg.disk:
+        progress(0.22)
+        partitions = partition_disk(cfg)
+        log(f"Target disk {cfg.disk} prepared")
+
     root_mount, boot, efi, btrfs, fstab = prepare_layout(cfg.root)
+    _check_disk_space(cfg.root)
     # Re-check after the Btrfs @root subvolume is mounted: an existing
     # installation can hide inside a subvolume that was not visible at the
     # top level.
@@ -760,26 +1151,34 @@ def install(
         log(f"Using {root_mount.fstype} on {root_mount.spec}")
     progress(0.35)
 
+    luks_uuid = partitions.luks_uuid if partitions else None
+    # The initramfs unlocks the container first, so root= points at the mapper
+    # device rather than at the encrypted partition.
+    root_spec = root_mount.spec
+    if luks_uuid:
+        root_spec = f"/dev/mapper/{cfg.luks_name}"
+        log(f"LUKS2 enabled on {cfg.disk} (mapper {root_spec})")
+
     state_dir = tempfile.mkdtemp(prefix="iceberg-install-state-")
     try:
         os.chmod(state_dir, 0o700)
-        script = _finalize_script(cfg, fstab, root_mount.spec, btrfs)
+        script = _finalize_script(cfg, fstab, root_spec, btrfs, luks_uuid)
         script_path = os.path.join(state_dir, "finalize.sh")
         with open(script_path, "w", encoding="utf-8") as handle:
             handle.write(script)
         os.chmod(script_path, 0o700)
-        if cfg.password:
-            password_path = os.path.join(state_dir, "password")
-            fd = os.open(password_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        if password_hash:
+            hash_path = os.path.join(state_dir, "password-hash")
+            fd = os.open(hash_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(cfg.password)
-                if not cfg.password.endswith("\n"):
-                    handle.write("\n")
+                handle.write(password_hash + "\n")
 
         # The finalize script calls bootc install to-filesystem itself, so the
         # entire install runs in one container and one mount namespace.
         args = _podman_install_args(cfg, state_dir)
-        bootc_args = _bootc_install_args(cfg, root_mount, boot, btrfs)
+        bootc_args = _bootc_install_args(
+            cfg, root_mount, boot, btrfs, root_spec=root_spec, luks_uuid=luks_uuid
+        )
         # Replace the script invocation with a wrapper that runs bootc first.
         wrapper = (
             "set -euo pipefail\n"
@@ -795,12 +1194,61 @@ def install(
 
         progress(0.45)
         run(args)
+        _rename_efi_boot_entry(cfg)
         progress(0.95)
     finally:
         shutil.rmtree(state_dir, ignore_errors=True)
 
     progress(1.0)
     log("Installation complete.")
+
+
+def _rename_efi_boot_entry(cfg: "InstallConfig") -> None:
+    """Give the firmware boot entry the Iceberg name.
+
+    bootc/bootupd creates the UEFI entry with the label ``Fedora`` even when
+    the image is branded differently.  The entry's device path and loader are
+    correct, so only the human-visible label needs fixing.  This runs on the
+    live system, which has efivarfs mounted; the install container does not.
+    A firmware that refuses the update must not fail an otherwise complete
+    installation, so failures are reported and skipped.
+    """
+    if not cfg.disk or shutil.which("efibootmgr") is None:
+        return
+    if not os.path.isdir("/sys/firmware/efi/efivars"):
+        return
+
+    esp = partition_path(cfg.disk, 1)
+    try:
+        partuuid = run(
+            ["blkid", "-s", "PARTUUID", "-o", "value", esp], capture=True
+        ).stdout.strip()
+    except InstallError:
+        log(f"warning: could not read the PARTUUID of {esp}; UEFI entry not renamed")
+        return
+    if not partuuid:
+        log(f"warning: {esp} has no PARTUUID; UEFI entry not renamed")
+        return
+
+    try:
+        listing = run(["efibootmgr", "-v"], capture=True).stdout
+    except InstallError as exc:
+        log(f"warning: could not list UEFI boot entries: {exc}")
+        return
+
+    for line in listing.splitlines():
+        if partuuid.lower() not in line.lower():
+            continue
+        match = re.match(r"Boot([0-9A-Fa-f]{4})", line)
+        if not match:
+            continue
+        bootnum = match.group(1)
+        try:
+            run(["efibootmgr", "-b", bootnum, "-L", "Iceberg Linux"])
+        except InstallError as exc:
+            log(f"warning: could not rename UEFI entry Boot{bootnum}: {exc}")
+        else:
+            log(f"UEFI boot entry Boot{bootnum} renamed to Iceberg Linux")
 
 
 def main_cli(argv: Sequence[str] | None = None) -> int:
@@ -825,8 +1273,11 @@ def main_cli(argv: Sequence[str] | None = None) -> int:
             data = json.load(handle)
         cfg = InstallConfig.from_mapping(data)
         _check_platform(cfg)
-        _check_disk_space(cfg.root)
         if args.dry_run:
+            if cfg.disk:
+                validate_install_disk(cfg.disk)
+            elif cfg.root:
+                _check_disk_space(cfg.root)
             log("Configuration is valid.")
             return 0
         install(cfg, progress=lambda value: log(f"progress {value * 100:.0f}%"))

@@ -12,21 +12,16 @@
 #
 # Environment:
 #   IMAGE   container image (default localhost/iceberg-live:45)
-#   OUT     output ISO path (default output/iceberg-live.iso)
+#   OUT     output ISO path (default output/iceberg-1.0.iso)
 #   LABEL   ISO volume label (default ICEBERG-LIVE)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 IMAGE="${IMAGE:-localhost/iceberg-live:45}"
-OUT="${OUT:-output/iceberg-live.iso}"
+OUT="${OUT:-output/iceberg-1.0.iso}"
 LABEL="${LABEL:-ICEBERG-LIVE}"
 
-GRUB_MKIMAGE="$(command -v grub2-mkimage || command -v grub-mkimage || true)"
-if [ -z "$GRUB_MKIMAGE" ]; then
-    echo "build-live-iso: missing required tool: grub2-mkimage (or grub-mkimage)" >&2
-    exit 1
-fi
 for tool in podman mksquashfs xorriso mformat mcopy mmd isoinfo; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "build-live-iso: missing required tool: $tool" >&2
@@ -40,7 +35,9 @@ if ! podman image exists "$IMAGE"; then
     exit 1
 fi
 
-work_root="${TMPDIR:-$(dirname "$OUT")/.iso-work}"
+# Keep the large intermediate tree next to the output (on real disk), not in
+# TMPDIR, which is frequently a small tmpfs.
+work_root="${ISO_WORK:-$(dirname "$OUT")/.iso-work}"
 mkdir -p "$(dirname "$OUT")" "$work_root"
 work="$(mktemp -d "$work_root/iceberg-live-iso.XXXXXX")"
 cleanup() {
@@ -84,45 +81,108 @@ podman unshare mksquashfs "$rootfs" "$iso/LiveOS/squashfs.img" \
 cp -f "$kernel" "$iso/images/pxeboot/vmlinuz"
 cp -f "$initrd" "$iso/images/pxeboot/initrd.img"
 
-echo "==> generating GRUB EFI boot image"
+echo "==> locating the signed Secure Boot chain"
+shim="$(find "$rootfs/usr/lib/efi/shim" -path '*/EFI/BOOT/BOOTX64.EFI' -print -quit 2>/dev/null || true)"
+mokmanager="$(find "$rootfs/usr/lib/efi/shim" -path '*/EFI/fedora/mmx64.efi' -print -quit 2>/dev/null || true)"
+signed_grub="$(find "$rootfs/usr/lib/efi/grub2" -path '*/EFI/fedora/grubx64.efi' -print -quit 2>/dev/null || true)"
+for signed in "$shim" "$signed_grub"; do
+    if [ ! -s "$signed" ]; then
+        echo "build-live-iso: missing signed EFI component." >&2
+        echo "The live image must contain Fedora-signed shim-x64 and grub2-efi-x64." >&2
+        exit 1
+    fi
+done
+echo "==> shim: $shim"
+echo "==> grub: $signed_grub"
+
+# Verify that every component carries an Authenticode certificate table.  The
+# real chain validation is the Secure Boot QEMU test; this catches an unsigned
+# binary before a 2 GiB ISO is produced.
+verify_pe_signature() {
+    python3 - "$1" <<'PY'
+import struct, sys
+path = sys.argv[1]
+with open(path, "rb") as handle:
+    data = handle.read()
+if data[:2] != b"MZ":
+    sys.exit(f"{path}: not a PE image")
+pe = struct.unpack_from("<I", data, 0x3C)[0]
+if data[pe:pe + 4] != b"PE\0\0":
+    sys.exit(f"{path}: missing PE signature")
+magic = struct.unpack_from("<H", data, pe + 24)[0]
+directories = pe + 24 + (112 if magic == 0x20B else 96)
+_va, size = struct.unpack_from("<II", data, directories + 4 * 8)
+if size == 0:
+    sys.exit(f"{path}: no Authenticode signature")
+print(f"{path}: signed ({size} bytes of certificate data)")
+PY
+}
+verify_pe_signature "$shim"
+verify_pe_signature "$signed_grub"
+verify_pe_signature "$kernel"
+
+echo "==> generating GRUB configuration"
 grub_cfg="$work/grub.cfg"
 cat > "$grub_cfg" <<EOF
 set default=0
 set timeout=10
-insmod all_video
-insmod gfxterm
-terminal_output gfxterm
-# GRUB starts from the El Torito EFI image; find the ISO9660 filesystem by
-# label so /images/pxeboot and /LiveOS resolve on the real CD.
-search --no-floppy --label ${LABEL} --set=root
+# Locate the ISO9660 filesystem that holds the kernel.  Looking for the file
+# itself is more robust than a label lookup: it works no matter how the medium
+# is attached (CD-ROM, USB, virtual drive) and does not depend on the ISO
+# volume id being readable at this point.  The label search is the fallback for
+# firmware/GRUB combinations where --file is unavailable.
+if ! search --no-floppy --file --set=root /images/pxeboot/vmlinuz; then
+    search --no-floppy --label ${LABEL} --set=root
+fi
+# rd.overlay=tmpfs:size=80% puts the writable live layer on a tmpfs that can
+# use most of RAM.  Without an explicit size the layer lives in /run, which
+# systemd caps at 20% of RAM, and staging an image for the installer then fails
+# with "no space left on device" even on machines with plenty of memory.
+#
+# dracut's dmsquash-live module also parses rd.overlay and, for the tmpfs:
+# form, asks for confirmation before creating a temporary overlay.  The answer
+# is always "yes" for a live medium, so disable that prompt; otherwise every
+# boot stops at a question on the console.
 menuentry "Iceberg Linux Live" {
-    linux /images/pxeboot/vmlinuz root=live:CDLABEL=${LABEL} rd.live.image rd.overlay=1 enforcing=0 quiet console=tty0 console=ttyS0,115200
+    linux /images/pxeboot/vmlinuz root=live:CDLABEL=${LABEL} rd.live.image rd.overlay=tmpfs:size=80% rd.live.overlay.nouserconfirmprompt=1 selinux=1 enforcing=0 quiet console=tty0 console=ttyS0,115200
     initrd /images/pxeboot/initrd.img
 }
-menuentry "Iceberg Linux Live (basic graphics)" {
-    linux /images/pxeboot/vmlinuz root=live:CDLABEL=${LABEL} rd.live.image rd.overlay=1 enforcing=0 nomodeset console=tty0 console=ttyS0,115200
+menuentry "Iceberg Linux Live (safe graphics)" {
+    linux /images/pxeboot/vmlinuz root=live:CDLABEL=${LABEL} rd.live.image rd.overlay=tmpfs:size=80% rd.live.overlay.nouserconfirmprompt=1 selinux=1 enforcing=0 nomodeset console=tty0 console=ttyS0,115200
     initrd /images/pxeboot/initrd.img
 }
 EOF
 
-# Note: there is no `initrd` module on Fedora -- the `initrd` command lives in
-# `linux.mod` (see `/usr/lib/grub/x86_64-efi/command.lst`).  Listing it
-# explicitly makes grub2-mkimage fail with "cannot open .../initrd.mod".
-"$GRUB_MKIMAGE" -O x86_64-efi -o "$work/grubx64.efi" -p /EFI/BOOT \
-    normal linux echo serial terminal part_gpt part_msdos fat ext2 btrfs iso9660 \
-    search search_label search_fs_uuid configfile test all_video gfxterm efi_gop efi_uga
-
-# A small FAT image is the El Torito EFI boot image.  Firmware can read this
-# directly; it does not need a full ESP on the ISO.
+# A FAT image is the El Torito EFI boot image.  Firmware starts BOOTX64.EFI,
+# which is the Microsoft-signed shim; shim verifies the Fedora-signed GRUB,
+# and GRUB verifies the Fedora-signed kernel through the shim lock protocol.
+# GRUB is placed in both locations shim may use for its second stage.
 efi_img="$work/efi.img"
-dd if=/dev/zero of="$efi_img" bs=1M count=8 status=none
-mformat -i "$efi_img" -v ICEBERG-EFI ::
-mmd -i "$efi_img" ::/EFI ::/EFI/BOOT
-mcopy -i "$efi_img" "$work/grubx64.efi" ::/EFI/BOOT/BOOTX64.EFI
+dd if=/dev/zero of="$efi_img" bs=1M count=24 status=none
+mformat -i "$efi_img" -v ICEBERG-ESP ::
+mmd -i "$efi_img" ::/EFI ::/EFI/BOOT ::/EFI/fedora
+mcopy -i "$efi_img" "$shim" ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i "$efi_img" "$shim" ::/EFI/fedora/shimx64.efi
+mcopy -i "$efi_img" "$signed_grub" ::/EFI/BOOT/grubx64.efi
+mcopy -i "$efi_img" "$signed_grub" ::/EFI/fedora/grubx64.efi
 mcopy -i "$efi_img" "$grub_cfg" ::/EFI/BOOT/grub.cfg
+mcopy -i "$efi_img" "$grub_cfg" ::/EFI/fedora/grub.cfg
+if [ -s "$mokmanager" ]; then
+    mcopy -i "$efi_img" "$mokmanager" ::/EFI/BOOT/mmx64.efi
+    mcopy -i "$efi_img" "$mokmanager" ::/EFI/fedora/mmx64.efi
+fi
+# NOTE: shim's fallback binary (fbx64.efi) must NOT be shipped on the ISO.
+# When it is present next to BOOTX64.EFI, this firmware runs it instead of the
+# shim (or immediately after shim returns) and that binary updates the boot
+# variables and calls ResetSystem(), which makes every ISO boot appear to fail
+# with "Reset System" before GRUB is ever reached.  A live medium is booted
+# directly, so the fallback boot-entry manager is not needed.
 
+mkdir -p "$iso/EFI/fedora" "$iso/boot/grub2"
 cp -f "$grub_cfg" "$iso/EFI/BOOT/grub.cfg"
+cp -f "$grub_cfg" "$iso/EFI/fedora/grub.cfg"
 cp -f "$grub_cfg" "$iso/boot/grub2/grub.cfg"
+cp -f "$signed_grub" "$iso/EFI/fedora/grubx64.efi"
 cp -f "$efi_img" "$iso/EFI/BOOT/efi.img"
 
 mkdir -p "$(dirname "$OUT")"

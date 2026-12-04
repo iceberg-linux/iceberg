@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Verify that the live ISO starts the TUI installer automatically.
+#
+# The QEMU harness attaches a FAT volume labelled ICBTUITEST.  When that
+# volume is absent this script exits immediately, so it is harmless on a normal
+# live boot.  It checks the service state and process, writes a marker to the
+# serial console and powers off; it never installs anything.
+set -euo pipefail
+
+say() {
+    echo "ICEBERG-TUI-CHECK: $*" >/dev/ttyS0 2>/dev/null || echo "ICEBERG-TUI-CHECK: $*"
+}
+
+seed=""
+for _ in $(seq 1 30); do
+    seed="$(findfs LABEL=ICBTUITEST 2>/dev/null || true)"
+    [ -n "$seed" ] && break
+    udevadm settle >/dev/null 2>&1 || true
+    sleep 0.5
+done
+[ -n "$seed" ] || exit 0
+
+state=""
+# The autotest service runs first (the installer is ordered after it), so allow
+# a little more than a minute for the whole chain on a slow machine.
+for _ in $(seq 1 90); do
+    state="$(systemctl is-active iceberg-installer.service 2>/dev/null || true)"
+    if [ "$state" = "active" ] && pgrep -f 'iceberg_tui.py|/usr/bin/iceberg-tui' >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+
+tty_path="$(systemctl show -p TTYPath --value iceberg-installer.service 2>/dev/null || true)"
+cmdline="$(pgrep -af 'iceberg_tui.py|/usr/bin/iceberg-tui' | head -n1 || true)"
+
+say "service=$state tty=$tty_path"
+say "process=$cmdline"
+if [ "$state" = "active" ] \
+    && [ "$tty_path" = "/dev/tty1" ] \
+    && pgrep -f 'iceberg_tui.py|/usr/bin/iceberg-tui' >/dev/null; then
+    say "OK: TUI installer started on tty1"
+else
+    say "FAILED: TUI installer did not start"
+    # Report why the unit did not run so the serial log is enough to diagnose
+    # a failure without attaching a second console.
+    unit="$(systemctl show \
+        -p LoadState -p ActiveState -p SubState -p Result -p Job -p ConditionResult \
+        --value iceberg-installer.service 2>&1 | tr '\n' ' ' || true)"
+    say "unit: $unit"
+    jobs="$(systemctl list-jobs --no-pager 2>&1 | tr '\n' ';' || true)"
+    say "jobs: $jobs"
+    journal="$(journalctl -b -u iceberg-installer.service --no-pager 2>&1 \
+        | tail -n 8 | tr '\n' '|' || true)"
+    say "journal: $journal"
+    say "tty1: $(ls -l /dev/tty1 2>&1 || true)"
+fi
+sync
+poweroff -f || true

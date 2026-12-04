@@ -1,0 +1,5 @@
+[allowlist]
+description = "Allow the public Flathub repository signing key"
+paths = [
+    '''rootfs/etc/flatpak/remotes\.d/flathub\.flatpakrepo$'''
+]

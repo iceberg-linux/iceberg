@@ -1,0 +1,15 @@
+#!/bin/sh
+# Iceberg Linux terminal installer launcher.
+#
+# The real implementation lives in iceberg_tui.py next to this file in the
+# live image (/usr/libexec/iceberg) and in the source tree.
+set -eu
+
+for dir in /usr/libexec/iceberg "$(dirname "$0")"; do
+    if [ -f "$dir/iceberg_tui.py" ]; then
+        exec python3 "$dir/iceberg_tui.py" "$@"
+    fi
+done
+
+echo "iceberg-tui: cannot find iceberg_tui.py" >&2
+exit 127

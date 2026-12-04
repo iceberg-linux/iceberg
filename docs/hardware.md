@@ -13,9 +13,12 @@ current mainstream distributions feel slow.
 | KDE Plasma | 4 GB | 8 GB | 25 GB |
 
 The running system requirements above are separate from the live installer.
-The live ISO runs a graphical session and pulls the chosen image into RAM-backed
-live storage before installing; 6–8 GiB of RAM is recommended for installation.
-The installed system itself runs comfortably in the minimum figures above.
+The live ISO boots to a text console and runs the dialog installer; no graphical
+session is needed. The installer pulls the chosen image into live storage before
+installing, and the live root is RAM-backed, so 6–8 GiB of RAM is recommended
+while installing. On a machine with less RAM, attach a scratch disk and the
+automated test harness mode keeps the container store on that disk. The
+installed system itself runs comfortably in the minimum figures above.
 
 The installer requires 20 GiB of free space. An update needs room for a second
 deployment; `iceberg-update` refuses to start with less than 2 GiB free on
@@ -23,8 +26,13 @@ deployment; `iceberg-update` refuses to start with less than 2 GiB free on
 
 ## Firmware and boot
 
-- UEFI is required. Secure Boot is not configured by Iceberg; disable it or
-  enroll your own keys if the firmware enforces it.
+- UEFI is required.
+- Secure Boot is supported with the Microsoft-signed Fedora shim,
+  Fedora-signed GRUB and a signed kernel. The live ISO and the installed system
+  boot with Secure Boot enabled when the firmware trusts the Microsoft
+  third-party CA; no MOK enrollment or custom keys are required.
+- Firmware whose key database does not include the Microsoft third-party CA
+  still needs Secure Boot disabled or custom keys enrolled.
 - Legacy BIOS is unsupported unless `allow_bios: true` is set explicitly.
 - The ESP is 1 GiB, which is enough for the kernel, initramfs and bootloader
   entries used by bootc.

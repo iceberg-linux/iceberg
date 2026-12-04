@@ -22,7 +22,7 @@ def main() -> int:
     parser.add_argument("--vars", required=True)
     parser.add_argument("--code", required=True)
     parser.add_argument("--user", default="test")
-    parser.add_argument("--password", default="test")
+    parser.add_argument("--password", default="Iceberg-7f3Kx9")
     parser.add_argument("--switch-to", required=True)
     parser.add_argument("--registry", default="10.0.2.2:5000")
     parser.add_argument("--log", required=True)

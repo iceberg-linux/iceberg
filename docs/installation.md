@@ -9,53 +9,73 @@
   for GNOME and KDE Plasma. The live installer also stages the downloaded image
   in RAM, so 6–8 GiB of RAM is recommended while installing.
 - Wired or wireless network access. The installer pulls the selected image from
-  `ghcr.io` during installation.
+  `ghcr.io` during installation. Iceberg images are public: no GitHub account or
+  token is required.
 - A target disk whose contents may be erased. The installer validates that the
   target does not already contain an operating system, but partitioning is
   destructive.
 
 The live session is not persistent. Nothing is written to internal disks until
-the Calamares summary is confirmed.
+the confirmation screen is accepted.
 
 ## Creating the USB stick
 
-Build or download `iceberg-live.iso`, then write it to a USB device. Replace
-`/dev/sdX` with the correct device — this erases it.
+Build or download the ISO, then write it to a USB device. Replace `/dev/sdX`
+with the correct device — this erases it.
 
 ```sh
-sudo dd if=output/iceberg-live.iso of=/dev/sdX bs=4M status=progress oflag=sync
+sudo dd if=output/iceberg-1.0.iso of=/dev/sdX bs=4M status=progress oflag=sync
 ```
 
 Fedora Media Writer and other raw-image writers also work. The ISO is a hybrid
-UEFI image; boot the firmware in UEFI mode and select the USB device.
+UEFI image; boot the firmware in UEFI mode and select the USB device. Secure
+Boot may remain enabled.
 
-## Guided installation (Calamares)
+## Guided installation (TUI)
 
-1. **Welcome** — checks storage, RAM, power and network connectivity. An
-   internet connection is required to fetch the image.
-2. **Location** — region and timezone. These are written into the installed
-   deployment.
-3. **Keyboard** — layout and variant, applied to both the console and X11.
-4. **Users** — a non-root user in the `wheel` group. Passwords must be at least
+The live image boots to a text console on tty1 and starts `iceberg-tui`
+automatically. It uses `dialog`, needs only a keyboard, and fits an 80×24
+terminal. Use the arrow keys and Enter; Cancel/Escape returns to the previous
+step where that is safe.
+
+1. **Welcome** — explains the keyboard controls and the destructive nature of
+   the installer.
+2. **Network** — verifies that `ghcr.io:443` is reachable. If it is not, the
+   installer can bring up an Ethernet or Wi-Fi interface through NetworkManager
+   and then retry.
+3. **Disk** — lists whole disks with size and model. Mounted disks are shown as
+   in use and are rejected. The selected disk is erased.
+4. **Edition** — GNOME, KDE Plasma, LXQt or Console. This selects the image to
+   install, not a package set to merge.
+5. **Filesystem** — Btrfs (recommended) or ext4.
+6. **Encryption** — optionally enables LUKS2 on the root partition. The
+   passphrase must be entered twice and be at least eight characters long.
+7. **User** — a non-root user in the `wheel` group, with a password of at least
    eight characters. The root account is locked; administration is done with
    `sudo`.
-5. **Desktop** — GNOME, KDE Plasma, LXQt or Console. This selects the image to
-   install, not a package set to merge.
-6. **Partitions** — the default erases the selected disk and creates the
-   Iceberg layout. Manual partitioning is available, but the root filesystem
-   must be Btrfs (preferred), ext4 or XFS, and a separate `/boot` and ESP are
-   required for a UEFI bootc system.
-7. **Summary** — review the choices. Installation cannot be cancelled once the
-   write phase starts.
-8. **Install** — the installer pulls the image, prepares the Btrfs subvolumes,
-   runs `bootc install to-filesystem`, writes hostname/timezone/locale/keyboard,
-   creates the user, and finalizes the deployment.
-9. **Finish** — reboot into the installed system.
+8. **Hostname**, **timezone** and **keyboard layout** — written into the
+   installed deployment.
+9. **Summary** — shows every choice and the exact target disk, followed by a
+   second confirmation that all data on the disk will be destroyed.
+10. **Install** — the installer pulls the image before touching the disk,
+    partitions it, creates the filesystem, optionally formats and opens the
+    LUKS2 container, runs `bootc install to-filesystem`, writes
+    hostname/timezone/locale/keyboard, creates the user, configures crypttab and
+    the dracut `crypt` module when encryption is enabled, rebuilds the installed
+    initramfs, and finalizes the deployment.
+11. **Finish** — remove the installation medium and reboot.
 
-If any step fails, Calamares reports the error and does not reboot. A failed
-pull happens before the target is modified. A failure during bootc install
-leaves an incomplete deployment; rerun the installer after reformatting the
-target.
+If a step fails, the installer shows the error, writes the full log to
+`/tmp/iceberg-install.log`, and offers to display it. A failed pull happens
+before the target is modified. A failure during bootc install leaves an
+incomplete deployment; rerun the installer after reformatting the target.
+
+The installer can also be started manually from another VT with
+`sudo iceberg-tui`, and its environment can be checked without installing:
+
+```sh
+sudo iceberg-tui --check
+```
 
 ## Btrfs layout created by the installer
 
@@ -78,6 +98,28 @@ The root subvolume is selected with `rootflags=subvol=@root,noatime,compress=zst
 `/var/home` is used (rather than `/home`) so that user data lives on its own
 subvolume while remaining compatible with bootc's `/var` handling.
 
+## LUKS2 encryption
+
+When encryption is enabled, the third partition is a LUKS2 container using
+AES-XTS-512 with Argon2id. The unlocked mapper device is
+`/dev/mapper/iceberg-root`, and the filesystem is created on top of it. The
+installed system gets:
+
+```
+/etc/crypttab:
+iceberg-root UUID=<luks-uuid> none luks,discard
+
+/etc/dracut.conf.d/90-iceberg-crypt.conf:
+add_dracutmodules+=" crypt "
+```
+
+The installer rebuilds the installed initramfs inside the deployment, adds
+`rd.luks.uuid=<luks-uuid>` and `rd.luks.name=<luks-uuid>=iceberg-root` to the
+kernel command line, and points the root mount specification at
+`/dev/mapper/iceberg-root`. On boot, dracut asks for the passphrase before
+mounting the root filesystem. Losing the passphrase means the data is
+unrecoverable.
+
 ## Non-interactive installation
 
 The same installer core is available as `iceberg-install` on the live image and
@@ -93,9 +135,12 @@ Example configuration:
 
 ```json
 {
-  "root": "/mnt/target",
+  "disk": "/dev/vda",
   "desktop": "lxqt",
   "image": "ghcr.io/iceberg-linux/iceberg-lxqt:45",
+  "filesystem": "btrfs",
+  "encrypt": false,
+  "luks_passphrase": "",
   "hostname": "iceberg-laptop",
   "timezone": "Europe/Berlin",
   "locale": "en_US.UTF-8",
@@ -110,9 +155,13 @@ Example configuration:
 }
 ```
 
-`root` must already be mounted with `/boot` and `/boot/efi` mounted below it.
-The command validates the platform, free space and target emptiness before it
-pulls anything. `--dry-run` performs validation only.
+`disk` makes the installer create the partition table, filesystems and mounts
+itself. To install into an already prepared target instead, omit `disk` and set
+`root` to a mount point that already has `/boot` and `/boot/efi` mounted below
+it. `filesystem` is one of `btrfs`, `ext4` or `xfs`; `encrypt` requires
+`luks_passphrase` (at least eight characters). The command validates the
+platform, disk, free space and target emptiness before it pulls anything.
+`--dry-run` performs validation only.
 
 Do not put the password in a world-readable file. The CLI reads it from the
 JSON, writes it to a `0600` file in a private temporary directory, and the
@@ -122,10 +171,20 @@ line.
 ## After installation
 
 - The installed system boots into the selected desktop (or a text console).
+- With LUKS2, enter the passphrase at the dracut prompt.
 - `iceberg-status` shows the active and previous deployments.
 - `iceberg-update` stages updates; see [updates.md](updates.md).
 - The first boot may take longer while systemd presets and Flatpak metadata are
   initialized.
+
+## Secure Boot
+
+The ISO and the installed system use Fedora's Microsoft-signed shim and
+Fedora-signed GRUB and kernel. Secure Boot should normally require no manual
+enrollment. If a machine has a customized key database that does not trust the
+Microsoft third-party CA, enroll the shim through the firmware UI (or disable
+Secure Boot) and report the machine model. See [testing.md](testing.md) for the
+actual Secure Boot validation performed.
 
 ## Unsupported configurations
 

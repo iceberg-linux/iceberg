@@ -49,12 +49,16 @@ limitations are real and are not hidden behind marketing language.
 ## Live environment
 
 - The live session is not persistent.
-- The live image uses LXQt even when GNOME or KDE is being installed.
+- The live image is console-first: it runs the dialog installer on tty1 and does
+  not start a graphical desktop, regardless of the edition being installed.
 - The installer pulls the selected image into live storage before installing.
   The live root is RAM-backed, so the live session needs enough memory to stage
   the image (roughly 6–8 GiB is comfortable). The installed system itself is
   much lighter; the console and LXQt variants run in far less.
-- The installer's automated test mode reads a small `ICEBERG-AUTOTEST` volume; it
+- If the live session runs out of space during the pull, the installer reports
+  it explicitly. Booting with more RAM or using the automated harness's scratch
+  disk avoids it; the target disk is not written until the image is staged.
+- The installer's automated test mode reads a small `ICBAUTOTEST` volume; it
   is shipped in the live image and is intended only for automated testing.
 
 ## Verification

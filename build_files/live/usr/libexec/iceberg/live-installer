@@ -1,0 +1,25 @@
+#!/bin/sh
+# Start the interactive Iceberg installer on the live console.
+#
+# Automated QEMU tests attach a FAT volume labelled ICBAUTOTEST and are
+# driven by iceberg-autotest.service instead; never show the TUI in that boot.
+set -eu
+
+if findfs LABEL=ICBAUTOTEST >/dev/null 2>&1; then
+    echo "ICEBERG: automated test volume present; not starting the TUI installer"
+    exit 0
+fi
+
+if [ -e /run/iceberg-autotest ]; then
+    echo "ICEBERG: automated test already running; not starting the TUI installer"
+    exit 0
+fi
+
+set +e
+/usr/bin/iceberg-tui
+status=$?
+set -e
+echo
+echo "The Iceberg installer exited (status $status)."
+echo "Starting a root shell. Run 'iceberg-tui' to try again or 'poweroff' to reboot."
+exec /bin/bash

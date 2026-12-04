@@ -23,3 +23,13 @@ rm -rf /var/cache/* 2>/dev/null || true
 
 # Empty transient directories that tmpfiles.d recreates at boot.
 rm -rf /var/tmp/* 2>/dev/null || true
+
+# The Fedora base ships kmscon, which replaces agetty on tty1 with a userspace
+# console.  It owns the virtual terminal and hides the kernel VT, so the
+# dialog installer cannot draw on tty1 and boot messages disappear.  Keep the
+# package (other packages depend on it) but mask its tty1 unit and use the
+# standard getty instead.  This runs for every variant, including the live
+# image.
+systemctl mask kmsconvt@tty1.service 2>/dev/null || true
+systemctl disable kmsconvt@tty1.service 2>/dev/null || true
+systemctl enable getty@tty1.service

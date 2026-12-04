@@ -2,7 +2,7 @@
 # Non-interactive installation used by the QEMU harnesses.
 #
 # This file ships only in the live image.  It looks for a small FAT volume
-# labelled ICEBERG-AUTOTEST that the test harness attaches to the virtual
+# labelled ICBAUTOTEST (11-character FAT limit) that the test harness attaches to the virtual
 # machine; a normal live boot has no such volume and skips this script.  The
 # configuration is read from that volume instead of the kernel command line so
 # the live ISO can be booted through real UEFI firmware (a direct -kernel boot
@@ -23,14 +23,18 @@ fail() {
 trap 'fail "unexpected error at line $LINENO"' ERR
 
 seed=""
-for _ in $(seq 1 30); do
-    seed="$(findfs LABEL=ICEBERG-AUTOTEST 2>/dev/null || true)"
-    [ -n "$seed" ] && break
-    udevadm settle >/dev/null 2>&1 || true
-    sleep 0.5
-done
+# The test harness attaches the seed volume before the machine boots, so udev
+# has normally already created its by-label link.  Do not loop for 15 seconds:
+# the interactive installer is ordered after this service, and a long probe
+# delays the TUI on every normal live boot.  One bounded settle is enough for
+# the late-device case.
+seed="$(findfs LABEL=ICBAUTOTEST 2>/dev/null || true)"
 if [ -z "$seed" ]; then
-    say "no ICEBERG-AUTOTEST volume; skipping automated install"
+    udevadm settle --timeout=10 >/dev/null 2>&1 || true
+    seed="$(findfs LABEL=ICBAUTOTEST 2>/dev/null || true)"
+fi
+if [ -z "$seed" ]; then
+    say "no ICBAUTOTEST volume; skipping automated install"
     exit 0
 fi
 
@@ -84,37 +88,32 @@ done
 scratch=/dev/vdc
 if [ -b "$scratch" ]; then
     say "using $scratch for container storage"
-    mkfs.ext4 -F -L ICEBERG-PODMAN "$scratch" >/dev/null
+    mkfs.ext4 -F -L ICEBERG-PODMAN "$scratch" >/dev/null \
+        || fail "cannot format $scratch for container storage"
     install -d -m 0700 /var/lib/containers
-    mount "$scratch" /var/lib/containers
+    mount "$scratch" /var/lib/containers \
+        || fail "cannot mount $scratch on /var/lib/containers"
+    # The live root is a small RAM-backed overlay.  Keep podman's image
+    # store, runtime state and scratch files on the disk, otherwise the
+    # multi-gigabyte image fills the live tmpfs and the pull fails with
+    # ENOSPC even though the disk has plenty of room.
+    install -d -m 0755 /etc/containers
+    cat > /etc/containers/storage.conf <<EOF
+[storage]
+driver = "overlay"
+graphroot = "/var/lib/containers/storage"
+runroot = "/var/lib/containers/runroot"
+EOF
+    install -d -m 0700 /var/lib/containers/tmp
+    export TMPDIR=/var/lib/containers/tmp
+    graphroot="$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null || true)"
+    if [ "$graphroot" != "/var/lib/containers/storage" ]; then
+        fail "podman is not using the scratch disk (graphroot=${graphroot:-unknown})"
+    fi
+    df -h /var/lib/containers /run >&2 || true
 fi
 
-say "partitioning $disk"
-wipefs -a "$disk" >/dev/null 2>&1 || true
-parted -s "$disk" mklabel gpt
-parted -s "$disk" mkpart ESP fat32 1MiB 1025MiB
-parted -s "$disk" set 1 esp on
-parted -s "$disk" mkpart boot ext4 1025MiB 2049MiB
-parted -s "$disk" mkpart root btrfs 2049MiB 100%
-udevadm settle || true
-for _ in $(seq 1 20); do
-    [ -b "${disk}3" ] && break
-    sleep 0.5
-done
-
-# Device names are stable for virtio disks, but resolve by partition number to
-# avoid assumptions about naming.
-part() { echo "${disk}$1"; }
-mkfs.fat -F32 -n ICEBERG-ESP "$(part 1)" >/dev/null
-mkfs.ext4 -F -L ICEBERG-BOOT "$(part 2)" >/dev/null
-mkfs.btrfs -f -L ICEBERG-ROOT "$(part 3)" >/dev/null
-
-install -d -m 0755 /mnt/target /mnt/target/boot /mnt/target/boot/efi
-mount "$(part 3)" /mnt/target
-mount "$(part 2)" /mnt/target/boot
-mount "$(part 1)" /mnt/target/boot/efi
-
-say "running installer"
+say "installing to $disk (the installer creates the partition table)"
 if ! iceberg-install --config "$config"; then
     fail "installer returned a non-zero exit code"
 fi

@@ -42,5 +42,29 @@ WallpaperMode=zoom
 ShowHidden=false
 EOF
 
+# LXQt reads the XDG defaults above for a new profile, but pcmanfm-qt can
+# override them.  Apply the wallpaper once on first login as well.
+install -d -m 0755 /usr/libexec/iceberg /etc/xdg/autostart
+cat > /usr/libexec/iceberg/iceberg-wallpaper-lxqt <<'EOF'
+#!/bin/sh
+[ -e "$HOME/.config/iceberg-wallpaper-applied" ] && exit 0
+if command -v pcmanfm-qt >/dev/null 2>&1; then
+    pcmanfm-qt --set-wallpaper=/usr/share/backgrounds/iceberg/iceberg.png >/dev/null 2>&1 \
+        && touch "$HOME/.config/iceberg-wallpaper-applied"
+fi
+exit 0
+EOF
+chmod 0755 /usr/libexec/iceberg/iceberg-wallpaper-lxqt
+cat > /etc/xdg/autostart/iceberg-wallpaper.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Iceberg wallpaper
+Comment=Apply the Iceberg desktop background on first login
+Exec=/usr/libexec/iceberg/iceberg-wallpaper-lxqt
+OnlyShowIn=LXQt;
+NoDisplay=true
+EOF
+
+test -f /usr/share/backgrounds/iceberg/iceberg.png
 test -x /usr/bin/lxqt-session
 test -x /usr/bin/sddm

@@ -90,7 +90,7 @@ grep -q "ICEBERG-AUTOTEST: OK: installation finished" "$INSTALL_LOG" \
 
 say "booting v1 and switching to v2"
 python3 "$(dirname "$0")/update-check.py" \
-    --disk "$DISK" --vars "$WORK/OVMF_VARS.fd" --code "$OVMF_CODE" \
+    --disk "$DISK" --vars "$OVMF_VARS" --code "$OVMF_CODE" \
     --user "$TEST_USER" --password "$TEST_PASSWORD" \
     --switch-to "$IMAGE_B" --registry "$GUEST_REGISTRY" --log "$WORK/update.log"
 

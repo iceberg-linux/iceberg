@@ -2,7 +2,7 @@ name: Build images
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -41,7 +41,11 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y podman
           fi
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get install -y skopeo
+          fi
           podman --version
+          skopeo --version
 
       - name: Build ${{ matrix.target }}
         run: |
@@ -66,3 +70,21 @@ jobs:
           podman tag "localhost/${{ matrix.image }}:$VERSION" "$REGISTRY/${{ matrix.image }}:$VERSION-$short"
           podman push "$REGISTRY/${{ matrix.image }}:$VERSION"
           podman push "$REGISTRY/${{ matrix.image }}:$VERSION-$short"
+
+      # New GHCR packages default to private.  Iceberg images must be pullable
+      # without credentials, so make the package public and then prove it with
+      # an anonymous inspect.  If the visibility API is unavailable the job
+      # still fails unless anonymous access actually works.
+      - name: Verify anonymous pull
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! skopeo inspect --no-creds \
+              "docker://$REGISTRY/${{ matrix.image }}:$VERSION" >/dev/null 2>&1; then
+            gh api -X PATCH \
+              "/orgs/${{ github.repository_owner }}/packages/container/${{ matrix.image }}" \
+              -f visibility=public >/dev/null || true
+            skopeo inspect --no-creds \
+              "docker://$REGISTRY/${{ matrix.image }}:$VERSION" >/dev/null
+          fi

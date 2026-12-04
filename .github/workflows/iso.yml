@@ -2,7 +2,7 @@ name: Live ISO
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 jobs:
@@ -15,12 +15,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            podman squashfs-tools xorriso mtools genisoimage \
-            grub2-common grub-efi-amd64-bin
-          # Fedora calls the tool grub2-mkimage; Debian/Ubuntu use grub-mkimage.
-          if ! command -v grub2-mkimage >/dev/null && command -v grub-mkimage >/dev/null; then
-            sudo ln -sf "$(command -v grub-mkimage)" /usr/local/bin/grub2-mkimage
-          fi
+            podman squashfs-tools xorriso mtools genisoimage
 
       - name: Build live image
         run: |
@@ -34,15 +29,15 @@ jobs:
         run: podman run --rm localhost/iceberg-live:45 bootc container lint
 
       - name: Build ISO
-        run: scripts/build-live-iso.sh
+        run: OUT=output/iceberg-1.0.iso scripts/build-live-iso.sh
 
       - name: Checksum
-        run: sha256sum output/iceberg-live.iso | tee output/iceberg-live.iso.sha256
+        run: sha256sum output/iceberg-1.0.iso | tee output/iceberg-1.0.iso.sha256
 
       - uses: actions/upload-artifact@v4
         with:
           name: iceberg-live-iso
           path: |
-            output/iceberg-live.iso
-            output/iceberg-live.iso.sha256
+            output/iceberg-1.0.iso
+            output/iceberg-1.0.iso.sha256
           retention-days: 14

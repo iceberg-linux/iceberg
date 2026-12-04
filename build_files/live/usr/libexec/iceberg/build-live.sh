@@ -3,6 +3,16 @@
 set -euo pipefail
 
 # --- live user --------------------------------------------------------------
+# The installer itself runs as root from systemd.  The live user exists so a
+# technician can open a shell on another VT for recovery and testing.
+#
+# /root and /home are symlinks into /var on bootc.  systemd-tmpfiles normally
+# creates the targets at boot, but dracut's base module installs /root while
+# this image is built, so the target must already exist here or the live
+# initramfs build fails with "installing '/root' to '/root'".  The mailbox
+# directory likewise avoids a useradd warning.
+install -d -m 0700 /var/roothome
+install -d -m 0775 /var/spool/mail
 if ! id liveuser >/dev/null 2>&1; then
     useradd -m -c "Iceberg Live User" -s /bin/bash liveuser
 fi
@@ -13,58 +23,12 @@ install -d -m 0755 /etc/sudoers.d
 printf 'liveuser ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/10-liveuser
 chmod 0440 /etc/sudoers.d/10-liveuser
 
-# --- session ----------------------------------------------------------------
-# SDDM autologins into LXQt.  Calamares starts from the LXQt autostart file,
-# not from a system service, so it inherits the live user's session.
-install -d -m 0755 /etc/sddm.conf.d
-cat > /etc/sddm.conf.d/10-iceberg-live.conf <<'EOF'
-[Autologin]
-User=liveuser
-Session=lxqt
-Relogin=false
-
-[General]
-HaltCommand=/usr/bin/systemctl poweroff
-RebootCommand=/usr/bin/systemctl reboot
-Numlock=on
-EOF
-
-install -d -m 0700 -o liveuser -g liveuser /home/liveuser/.config/autostart
-cat > /home/liveuser/.config/autostart/iceberg-installer.desktop <<'EOF'
-[Desktop Entry]
-Type=Application
-Name=Install Iceberg
-Comment=Install Iceberg Linux on this computer
-Exec=sh -c '[ -e /run/iceberg-autotest ] || sudo -E calamares -d'
-Icon=iceberg-logo
-Terminal=false
-X-GNOME-Autostart-enabled=true
-X-LXQt-Need-Tray=false
-EOF
-chown -R liveuser:liveuser /home/liveuser
-
-cat > /usr/share/applications/iceberg-installer.desktop <<'EOF'
-[Desktop Entry]
-Type=Application
-Name=Install Iceberg
-Comment=Install Iceberg Linux on this computer
-Exec=sudo -E calamares -d
-Icon=iceberg-logo
-Terminal=false
-Categories=System;
-EOF
-
-# A visible launcher on the live desktop.
-install -d -m 0755 /home/liveuser/Desktop
-cp /usr/share/applications/iceberg-installer.desktop /home/liveuser/Desktop/
-chown -R liveuser:liveuser /home/liveuser/Desktop
-
-# --- live identity ----------------------------------------------------------
+# --- identity ---------------------------------------------------------------
 cat > /etc/motd.d/20-iceberg-live <<'EOF'
 Iceberg Linux live installer
 
-The installer starts automatically.  If it is closed, open "Install Iceberg"
-from the application menu or run `sudo calamares`.
+The text installer starts automatically on this console.  If it is closed,
+log in on another VT and run `sudo iceberg-tui`.
 
 The live session is not persistent.  Nothing is written to your disks until
 you confirm the installation.
@@ -86,39 +50,22 @@ systemctl mask \
     rpm-ostreed-automatic.service \
     rpm-ostreed-automatic.timer \
     bootloader-update.service 2>/dev/null || true
-systemctl enable sddm.service NetworkManager.service
-# The unit is harmless on a normal live boot: it exits immediately when the
-# ICEBERG-AUTOTEST seed volume is absent.
+
+# Console-first live environment: the installer owns tty1, NetworkManager
+# brings up the network, and the automated test unit runs only when the QEMU
+# harness attached its seed volume.
+systemctl enable NetworkManager.service
+# finalize.sh masks kmscon on every variant.  Mask it again here in case the
+# live package install re-enables the tty1 unit: it must not take over tty1
+# and hide the installer.
+systemctl mask kmsconvt@tty1.service 2>/dev/null || true
+systemctl disable kmsconvt@tty1.service 2>/dev/null || true
 systemctl enable iceberg-autotest.service
-systemctl set-default graphical.target
+systemctl enable iceberg-tui-check.service
+systemctl enable iceberg-installer.service
+systemctl set-default multi-user.target
 
-# LXQt defaults for the live session (the installed LXQt variant applies the
-# same settings through build_files/desktop/lxqt.sh).
-install -d -m 0755 /etc/xdg/lxqt /etc/xdg/pcmanfm-qt/lxqt
-cat > /etc/xdg/lxqt/lxqt.conf <<'EOF'
-[General]
-icon_theme=breeze
-style=Fusion
-theme=light
-
-[Palette]
-window_color=#f5f7fa
-base_color=#ffffff
-text_color=#1f1f2e
-window_text_color=#1f1f2e
-highlight_color=#2b7fb8
-highlighted_text_color=#ffffff
-EOF
-cat > /etc/xdg/pcmanfm-qt/lxqt/settings.conf <<'EOF'
-[System]
-DefaultView=browser
-
-[Desktop]
-Wallpaper=file:///usr/share/backgrounds/iceberg/iceberg.png
-WallpaperMode=zoom
-ShowHidden=false
-EOF
-
+# --- live initramfs ---------------------------------------------------------
 # The live environment must not try to mount a composefs/bootc root.
 install -d -m 0755 /etc/dracut.conf.d
 cat > /etc/dracut.conf.d/90-iceberg-live.conf <<'EOF'
@@ -159,9 +106,12 @@ EOF
 done
 
 # --- checks -----------------------------------------------------------------
-test -x /usr/bin/calamares
+test -x /usr/bin/dialog
+test -x /usr/bin/iceberg-tui
 test -x /usr/bin/iceberg-install
+test -x /usr/libexec/iceberg/live-installer
+test -f /usr/libexec/iceberg/iceberg_install.py
+test -f /usr/libexec/iceberg/iceberg_tui.py
 test -x /usr/bin/podman
-test -f /etc/calamares/settings.conf
 test -s "/usr/lib/modules/${kver}/vmlinuz"
 test -s "/usr/lib/modules/${kver}/initramfs.img"

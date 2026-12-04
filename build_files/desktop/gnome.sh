@@ -39,5 +39,6 @@ picture-uri='file:///usr/share/backgrounds/iceberg/iceberg.png'
 EOF
 dconf update
 
+test -f /usr/share/backgrounds/iceberg/iceberg.png
 test -x /usr/bin/gnome-shell
 test -x /usr/sbin/gdm || test -x /usr/bin/gdm

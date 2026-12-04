@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import sys
 
 import pexpect
@@ -22,18 +23,30 @@ def main() -> int:
     parser.add_argument("--memory", default="4096")
     parser.add_argument("--cpus", default="2")
     parser.add_argument("--user", default="test")
-    parser.add_argument("--password", default="test")
+    parser.add_argument("--password", default="Iceberg-7f3Kx9")
     parser.add_argument("--log", required=True)
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--passphrase", default="", help="LUKS passphrase to enter at boot")
+    parser.add_argument("--secure-boot", action="store_true", help="assert Secure Boot is enabled")
+    parser.add_argument("--desktop", default="", help="desktop whose wallpaper configuration to verify")
     args = parser.parse_args()
 
     accel = "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg"
+    machine = f"q35,accel={accel}"
+    if args.secure_boot:
+        # The secboot firmware enforces Secure Boot only with SMM and a
+        # protected pflash device (matching tests/qemu/lib.sh).
+        machine += ",smm=on"
     cmd = [
         "qemu-system-x86_64",
-        "-machine", f"q35,accel={accel}",
+        "-machine", machine,
         "-cpu", "max",
         "-m", args.memory,
         "-smp", args.cpus,
+    ]
+    if args.secure_boot:
+        cmd += ["-global", "driver=cfi.pflash01,property=secure,value=on"]
+    cmd += [
         "-drive", f"if=pflash,format=raw,readonly=on,file={args.code}",
         "-drive", f"if=pflash,format=raw,file={args.vars}",
         "-drive", f"file={args.disk},if=virtio,format=qcow2",
@@ -50,8 +63,9 @@ def main() -> int:
     child.logfile = log
     prompt = r"[\$#] "
 
-    def login() -> None:
-        child.expect(r"login:")
+    def login(seen: bool = False) -> None:
+        if not seen:
+            child.expect(r"login:")
         child.sendline(args.user)
         child.expect(r"Password:")
         child.sendline(args.password)
@@ -62,7 +76,9 @@ def main() -> int:
         child.expect(prompt)
 
     def sudo(command: str, marker: str | None = None, timeout: int = 300) -> None:
-        child.sendline(f"sudo -S -k {command}")
+        # Run the whole command under root; shell control operators (`if`,
+        # `&&`) must not be parsed by the outer test shell before sudo.
+        child.sendline(f"sudo -S -k bash -c {shlex.quote(command)}")
         expected = marker or prompt
         index = child.expect([r"[Pp]assword.*:", expected], timeout=timeout)
         if index == 0:
@@ -72,15 +88,71 @@ def main() -> int:
             child.expect(prompt, timeout=timeout)
 
     try:
-        login()
+        seen_login = False
+        if args.passphrase:
+            # dracut asks before the root filesystem is mounted.  Some builds
+            # print "Please enter passphrase for disk ..." and some just
+            # "Enter passphrase for /dev/...".
+            index = child.expect(
+                [r"[Pp]assphrase.*:", r"login:"], timeout=args.timeout
+            )
+            if index == 0:
+                child.sendline(args.passphrase)
+                child.expect(r"login:", timeout=args.timeout)
+                seen_login = True
+            else:
+                seen_login = True
+        login(seen=seen_login)
         child.sendline("systemctl is-system-running --wait || true")
         child.expect(prompt, timeout=120)
 
+        if args.secure_boot:
+            sudo(
+                "test \"$(od -An -t u1 "
+                "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c "
+                "| awk '{print $NF}')\" = 1 && echo ICEBERG-SECUREBOOT-ON",
+                "ICEBERG-SECUREBOOT-ON",
+            )
+
         sudo(
-            "iceberg-status >/dev/null 2>&1 && echo ICEBERG-STATUS-OK",
+            "iceberg-status >/dev/null && echo ICEBERG-STATUS-OK",
             "ICEBERG-STATUS-OK",
         )
+        sudo(
+            "id -nG test | grep -qw wheel && echo ICEBERG-WHEEL-OK",
+            "ICEBERG-WHEEL-OK",
+        )
         sudo("true && echo ICEBERG-SUDO-OK", "ICEBERG-SUDO-OK")
+        sudo(
+            "if efibootmgr | grep -Eq '^Boot[0-9A-Fa-f]{4}\\*? Fedora'; "
+            "then echo ICEBERG-BOOT-LABEL-FEDORA; "
+            "else echo ICEBERG-BOOT-LABEL-OK; fi",
+            "ICEBERG-BOOT-LABEL-OK",
+        )
+
+        if args.desktop:
+            checks = {
+                "gnome": (
+                    "grep -rqs \"picture-uri='file:///usr/share/backgrounds/"
+                    "iceberg/iceberg.png'\" /etc/dconf/db/local.d/"
+                ),
+                "kde": (
+                    "grep -qs 'iceberg.png' "
+                    "/usr/share/plasma/look-and-feel/*/contents/defaults "
+                    "/usr/libexec/iceberg/iceberg-wallpaper-kde"
+                ),
+                "lxqt": (
+                    "grep -qs 'Wallpaper=file:///usr/share/backgrounds/iceberg/"
+                    "iceberg.png' /etc/xdg/pcmanfm-qt/lxqt/settings.conf"
+                ),
+            }
+            desktop_check = checks.get(args.desktop)
+            if desktop_check:
+                sudo(
+                    "test -f /usr/share/backgrounds/iceberg/iceberg.png && "
+                    f"{desktop_check} && echo ICEBERG-WALLPAPER-OK",
+                    "ICEBERG-WALLPAPER-OK",
+                )
 
         child.sendline("sudo -S -k systemctl poweroff")
         index = child.expect([r"[Pp]assword.*:", pexpect.EOF], timeout=120)

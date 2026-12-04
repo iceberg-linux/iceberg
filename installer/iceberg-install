@@ -6,8 +6,8 @@ Usage:
     sudo iceberg-install --config /path/to/install.json --dry-run
 
 The JSON schema is documented in docs/installation.md.  This command uses the
-same code path as the Calamares job, which is what makes automated QEMU tests
-meaningful.
+same code path as the interactive ``iceberg-tui`` installer, which is what
+makes automated QEMU tests meaningful.
 """
 
 import os

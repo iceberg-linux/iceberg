@@ -24,7 +24,7 @@ exec qemu-system-x86_64 \
     -cpu max \
     -m "$MEMORY" -smp "$CPUS" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
-    -drive "if=pflash,format=raw,file=$WORK/OVMF_VARS.fd" \
+    -drive "if=pflash,format=raw,file=$OVMF_VARS" \
     -drive "file=$DISK,if=virtio,format=qcow2" \
     -cdrom "$ISO" \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \

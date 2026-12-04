@@ -5,7 +5,7 @@ dolphin
 konsole
 kate
 ark
-discover
+plasma-discover
 plasma-print-manager
 firefox
 mesa-dri-drivers

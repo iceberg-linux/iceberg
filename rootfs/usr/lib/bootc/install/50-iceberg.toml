@@ -1,4 +1,4 @@
-# Default filesystem for `bootc install to-disk`.  The Calamares installer
-# creates the same filesystem and subvolume layout explicitly.
+# Default filesystem for `bootc install to-disk`.  The Iceberg installers
+# create the same filesystem and subvolume layout explicitly.
 [install.filesystem.root]
 type = "btrfs"

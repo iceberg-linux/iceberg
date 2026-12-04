@@ -3,8 +3,8 @@
 output
 docs
 tests
-__pycache__
-*.pyc
+**/__pycache__
+**/*.pyc
 *.iso
 *.qcow2
 *.raw

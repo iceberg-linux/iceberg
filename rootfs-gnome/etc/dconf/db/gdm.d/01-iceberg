@@ -1,2 +1,8 @@
 [org/gnome/login-screen]
 logo='/usr/share/pixmaps/iceberg-gdm.png'
+
+[org/gnome/desktop/background]
+picture-uri='file:///usr/share/backgrounds/iceberg/iceberg.png'
+picture-uri-dark='file:///usr/share/backgrounds/iceberg/iceberg.png'
+picture-options='zoom'
+primary-color='#1f1f2e'

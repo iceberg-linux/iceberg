@@ -31,6 +31,14 @@ xfsprogs
 dosfstools
 cryptsetup
 
+# UEFI boot chain (signed shim, GRUB and kernel verification)
+shim-x64
+grub2-efi-x64
+grub2-efi-x64-modules
+grub2-tools
+grub2-tools-extra
+efibootmgr
+
 # Networking
 NetworkManager
 NetworkManager-wifi

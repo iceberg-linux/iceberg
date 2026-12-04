@@ -4,12 +4,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WORK="${WORK:-$ROOT/tests/qemu/work}"
-ISO="${ISO:-$ROOT/output/iceberg-live.iso}"
+ISO="${ISO:-$ROOT/output/iceberg-1.0.iso}"
 MEMORY="${MEMORY:-4096}"
 CPUS="${CPUS:-2}"
 DESKTOP="${DESKTOP:-lxqt}"
 TEST_USER="${TEST_USER:-test}"
-TEST_PASSWORD="${TEST_PASSWORD:-test}"
+TEST_PASSWORD="${TEST_PASSWORD:-Iceberg-7f3Kx9}"
 TEST_HOSTNAME="${TEST_HOSTNAME:-iceberg-test}"
 
 # Registry defaults to the public image.  Set REGISTRY to a local plain-HTTP
@@ -20,6 +20,18 @@ REGISTRY="${REGISTRY:-}"
 
 OVMF_CODE="${OVMF_CODE:-/usr/share/edk2/ovmf/OVMF_CODE.fd}"
 OVMF_VARS_SRC="${OVMF_VARS_SRC:-/usr/share/edk2/ovmf/OVMF_VARS.fd}"
+if [ "${SECURE_BOOT:-0}" = "1" ]; then
+    OVMF_CODE="${OVMF_CODE_OVERRIDE:-/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd}"
+    OVMF_VARS_SRC="${OVMF_VARS_OVERRIDE:-/usr/share/edk2/ovmf/OVMF_VARS.secboot.fd}"
+fi
+if [ "${SECURE_BOOT:-0}" = "1" ]; then
+    # Secure Boot needs a variable store with the pre-enrolled PK/KEK/db
+    # databases; keep it separate from the ordinary one so the two test modes
+    # never share a NVRAM file.
+    OVMF_VARS="${OVMF_VARS:-$WORK/OVMF_VARS.secboot.fd}"
+else
+    OVMF_VARS="${OVMF_VARS:-$WORK/OVMF_VARS.fd}"
+fi
 
 say() {
     printf '==> %s\n' "$*" >&2
@@ -41,8 +53,8 @@ prepare_work() {
     [ -f "$ISO" ] || die "live ISO not found: $ISO (run 'just iso' first)"
     [ -f "$OVMF_CODE" ] || die "OVMF firmware not found: $OVMF_CODE"
     [ -f "$OVMF_VARS_SRC" ] || die "OVMF variables not found: $OVMF_VARS_SRC"
-    if [ ! -f "$WORK/OVMF_VARS.fd" ]; then
-        cp "$OVMF_VARS_SRC" "$WORK/OVMF_VARS.fd"
+    if [ ! -f "$OVMF_VARS" ] || [ "${SECURE_BOOT:-0}" = "1" ]; then
+        cp "$OVMF_VARS_SRC" "$OVMF_VARS"
     fi
 }
 
@@ -68,14 +80,14 @@ extract_live_kernel() {
 }
 
 # Create a small FAT volume carrying autotest.json.  The live image looks for
-# the ICEBERG-AUTOTEST label, so the ISO can be booted through real UEFI
+# the ICBAUTOTEST label, so the ISO can be booted through real UEFI
 # firmware: kernel command-line arguments are not available on that path.
 make_seed_image() {
     local image="$1" config="$2"
     require mkfs.vfat mcopy
     rm -f "$image"
-    truncate -s 8M "$image"
-    mkfs.vfat -F 16 -n ICEBERG-AUTOTEST "$image" >/dev/null
+    truncate -s 16M "$image"
+    mkfs.vfat -F 16 -n ICBAUTOTEST "$image" >/dev/null
     mcopy -i "$image" "$config" ::/autotest.json
 }
 
@@ -84,13 +96,22 @@ make_seed_image() {
 run_qemu_serial_file() {
     local log="$1" timeout="$2"
     shift 2
+    local machine="q35,accel=$(qemu_accel)"
+    local firmware_args=()
+    if [ "${SECURE_BOOT:-0}" = "1" ]; then
+        # Fedora's secboot OVMF requires SMM and a protected pflash device to
+        # enforce Secure Boot; without it the firmware reports setup mode.
+        machine="${machine},smm=on"
+        firmware_args=(-global driver=cfi.pflash01,property=secure,value=on)
+    fi
     rm -f "$log"
     timeout --foreground "$timeout" qemu-system-x86_64 \
-        -machine "q35,accel=$(qemu_accel)" \
+        -machine "$machine" \
         -cpu max \
         -m "$MEMORY" -smp "$CPUS" \
+        "${firmware_args[@]}" \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
-        -drive "if=pflash,format=raw,file=$WORK/OVMF_VARS.fd" \
+        -drive "if=pflash,format=raw,file=$OVMF_VARS" \
         -display none -monitor none -no-reboot \
         -serial "file:$log" \
         "$@"

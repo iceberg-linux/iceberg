@@ -25,6 +25,7 @@ tests/qemu/*.json
 tests/qemu/*.pid
 tests/qemu/*.log
 tests/qemu/*.qcow2
+tests/qemu/work/
 
 # Local ISO build work directory (large, keep off tmpfs)
 .build-tmp/

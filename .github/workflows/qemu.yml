@@ -26,8 +26,12 @@ jobs:
       - name: Build images
         run: |
           podman build --target live -t localhost/iceberg-live:45 .
-          podman build --target "${{ matrix.desktop }}" \
-            -t "localhost/iceberg-${{ matrix.desktop }}:45" .
+          # GNOME ships as ghcr.io/iceberg-linux/iceberg:45; the other
+          # desktops keep their suffix.  The install test looks for this exact
+          # local tag, so mirror the production naming here.
+          repo="iceberg-${{ matrix.desktop }}"
+          [ "${{ matrix.desktop }}" = gnome ] && repo=iceberg
+          podman build --target "${{ matrix.desktop }}" -t "localhost/${repo}:45" .
 
       - name: Build ISO
         run: scripts/build-live-iso.sh

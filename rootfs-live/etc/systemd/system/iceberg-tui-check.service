@@ -1,0 +1,17 @@
+[Unit]
+Description=Iceberg live TUI startup check
+After=iceberg-installer.service
+Wants=iceberg-installer.service
+# The helper exits immediately unless the QEMU harness attached an
+# ICBTUITEST label, so this unit is inert on real live boots.
+Before=poweroff.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/iceberg/tui-check
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

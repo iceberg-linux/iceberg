@@ -31,7 +31,14 @@ LOCAL_IMAGE=""
 if [ -n "$REGISTRY" ]; then
     HOST_PORT="${REGISTRY##*:}"
     GUEST_REGISTRY="10.0.2.2:${HOST_PORT}"
-    LOCAL_IMAGE="localhost/iceberg-${DESKTOP}:45"
+    # GNOME is published as ghcr.io/iceberg-linux/iceberg:45, the other
+    # variants as iceberg-<desktop>:45.  Mirror that exactly in the test
+    # registry so the installed image reference looks like production.
+    case "$DESKTOP" in
+        gnome) REPO_NAME="iceberg" ;;
+        *)     REPO_NAME="iceberg-${DESKTOP}" ;;
+    esac
+    LOCAL_IMAGE="localhost/${REPO_NAME}:45"
     say "starting local registry on port $HOST_PORT"
     if ! podman container exists iceberg-test-registry; then
         podman run -d --name iceberg-test-registry -p "${HOST_PORT}:5000" \
@@ -45,8 +52,8 @@ if [ -n "$REGISTRY" ]; then
     done
     podman image exists "$LOCAL_IMAGE" \
         || die "local image $LOCAL_IMAGE not found (run 'just build-${DESKTOP}')"
-    HOST_IMAGE="localhost:${HOST_PORT}/iceberg-${DESKTOP}:45"
-    GUEST_IMAGE="${GUEST_REGISTRY}/iceberg-${DESKTOP}:45"
+    HOST_IMAGE="localhost:${HOST_PORT}/${REPO_NAME}:45"
+    GUEST_IMAGE="${GUEST_REGISTRY}/${REPO_NAME}:45"
     say "pushing $LOCAL_IMAGE to $HOST_IMAGE"
     podman tag "$LOCAL_IMAGE" "$HOST_IMAGE"
     podman push --tls-verify=false "$HOST_IMAGE" >/dev/null
@@ -62,6 +69,13 @@ fi
 
 INSTALL_LOG="$WORK/install-${DESKTOP}.log"
 CONFIG="$WORK/autotest-${DESKTOP}.json"
+if [ "${ENCRYPT:-0}" = "1" ]; then
+    ENCRYPT_JSON=true
+    LUKS_PASSPHRASE="${LUKS_PASSPHRASE:-iceberg-test-passphrase}"
+else
+    ENCRYPT_JSON=false
+    LUKS_PASSPHRASE=""
+fi
 cat > "$CONFIG" <<EOF
 {
   "disk": "/dev/vda",
@@ -69,6 +83,9 @@ cat > "$CONFIG" <<EOF
   "root": "/mnt/target",
   "desktop": "${DESKTOP}",
   "image": "${IMAGE}",
+  "filesystem": "${FILESYSTEM:-btrfs}",
+  "encrypt": ${ENCRYPT_JSON},
+  "luks_passphrase": "${LUKS_PASSPHRASE}",
   "hostname": "${TEST_HOSTNAME}",
   "timezone": "UTC",
   "locale": "en_US.UTF-8",
@@ -110,12 +127,23 @@ if ! grep -q "ICEBERG-AUTOTEST: OK: installation finished" "$INSTALL_LOG"; then
 fi
 
 say "installation finished; booting the installed system"
-python3 "$(dirname "$0")/boot-installed.py" \
-    --disk "$DISK" \
-    --vars "$WORK/OVMF_VARS.fd" \
-    --code "$OVMF_CODE" \
-    --memory "$MEMORY" --cpus "$CPUS" \
-    --user "$TEST_USER" --password "$TEST_PASSWORD" \
+BOOT_ARGS=(
+    --disk "$DISK"
+    --vars "$OVMF_VARS"
+    --code "$OVMF_CODE"
+    --memory "$MEMORY" --cpus "$CPUS"
+    --user "$TEST_USER" --password "$TEST_PASSWORD"
     --log "$WORK/boot-${DESKTOP}.log"
+)
+if [ -n "${LUKS_PASSPHRASE:-}" ]; then
+    BOOT_ARGS+=(--passphrase "$LUKS_PASSPHRASE")
+fi
+if [ "${SECURE_BOOT:-0}" = "1" ]; then
+    BOOT_ARGS+=(--secure-boot)
+fi
+if [ "$DESKTOP" != "console" ]; then
+    BOOT_ARGS+=(--desktop "$DESKTOP")
+fi
+python3 "$(dirname "$0")/boot-installed.py" "${BOOT_ARGS[@]}"
 
 say "PASS: $DESKTOP installed and booted"

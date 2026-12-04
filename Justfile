@@ -76,26 +76,40 @@ validate:
 unit:
     python3 -m unittest discover -s tests -v
 
-# Build the bootable UEFI live ISO from the local live image.
+# Build the bootable UEFI Secure Boot live ISO from the local live image.
 iso: build-live
-    IMAGE={{image_live}} OUT=output/iceberg-live.iso scripts/build-live-iso.sh
+    IMAGE={{image_live}} OUT=output/iceberg-1.0.iso scripts/build-live-iso.sh
 
 # Boot the live ISO in QEMU with UEFI firmware and a scratch disk.
 run-live: iso
     tests/qemu/run-live.sh
 
+# Verify that the live ISO starts the TUI installer automatically.
+tui-test: iso
+    tests/qemu/tui-test.sh
+
 # Non-interactive install into a scratch QEMU disk (requires the live ISO).
 # Builds the selected desktop image (ICEBERG_DESKTOP, default lxqt) and serves
 # it from a throwaway local registry on port 5000.
 install-test: iso
-    podman build --target {{desktop}} -t localhost/iceberg-{{desktop}}:{{version}} .
+    podman build --target {{desktop}} -t localhost/{{ if desktop == "gnome" { "iceberg" } else { "iceberg-" + desktop } }}:{{version}} .
     DESKTOP={{desktop}} REGISTRY=localhost:5000 tests/qemu/install-test.sh
+
+# LUKS2 encrypted install and boot.
+luks-test: iso
+    podman build --target console -t localhost/iceberg-console:{{version}} .
+    DESKTOP=console REGISTRY=localhost:5000 tests/qemu/luks-test.sh
+
+# Secure Boot install and boot with OVMF's Secure Boot firmware.
+secureboot-test: iso
+    podman build --target console -t localhost/iceberg-console:{{version}} .
+    DESKTOP=console REGISTRY=localhost:5000 tests/qemu/secureboot-test.sh
 
 # Real update/rollback test: build two revisions, install, switch, roll back.
 update-test: iso
     DESKTOP={{desktop}} tests/qemu/update-test.sh
 
-# Quick qcow2 without the Calamares installer.  Requires root/rootful podman.
+# Quick qcow2 without the TUI installer.  Requires root/rootful podman.
 qcow2: build-gnome
     mkdir -p output
     sudo podman run --rm -it --privileged --pull=newer \

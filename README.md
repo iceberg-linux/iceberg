@@ -33,13 +33,13 @@ deployment remains bootable.
 
 ## Disk layout
 
-The Calamares installer creates a GPT/UEFI layout:
+The TUI installer creates a GPT/UEFI layout:
 
 | Partition | Filesystem | Size | Mount |
 | --- | --- | --- | --- |
 | ESP | FAT32 | 1 GiB | `/boot/efi` |
 | boot | ext4 | 1 GiB | `/boot` |
-| root | Btrfs | remainder | `/` |
+| root | Btrfs, ext4 or XFS (optionally LUKS2) | remainder | `/` |
 
 Btrfs uses a flat subvolume layout: `@root` mounted at `/`, `@home` at
 `/var/home`, `@log` at `/var/log`, `@cache` at `/var/cache` and `@snapshots` at
@@ -48,17 +48,22 @@ entry: the ostree/composefs stateroot owns `/var`. Compression is `zstd:1` with
 `noatime`. There is deliberately no `/etc/fstab` entry for `/`; the initramfs
 mounts `@root` using `rootflags=subvol=@root`.
 
+Optional LUKS2 encryption wraps the root partition. The installer opens the
+container as `/dev/mapper/iceberg-root`, writes `/etc/crypttab`, enables the
+dracut `crypt` module and rebuilds the installed initramfs, so the passphrase
+prompt appears before the root filesystem is mounted.
+
 ## Build
 
 Requirements: podman (rootless is fine for image builds), Python 3, and — for
-the ISO — `mksquashfs`, `xorriso`, `grub2-mkimage`, `mtools` and `isoinfo`.
+the ISO — `mksquashfs`, `xorriso`, `mtools` and `isoinfo`.
 
 ```sh
 just build          # all variants + live installer image
 just build-gnome    # one variant
 just lint           # bootc container lint on every image
 just test           # static validation + installer unit tests
-just iso            # output/iceberg-live.iso
+just iso            # output/iceberg-1.0.iso
 ```
 
 Without `just`:
@@ -71,17 +76,20 @@ scripts/build-live-iso.sh
 
 ## Install
 
-1. Write `output/iceberg-live.iso` to a USB stick (for example with
-   `dd` or Fedora Media Writer) and boot it in UEFI mode.
-2. The live LXQt session starts Calamares automatically. Choose language,
-   keyboard, user, desktop environment and the target disk.
-3. The installer pulls the selected image, creates the Btrfs layout and runs
+1. Write `output/iceberg-1.0.iso` to a USB stick (for example with
+   `dd` or Fedora Media Writer) and boot it in UEFI mode. Secure Boot can stay
+   enabled: the ISO boots the Microsoft-signed shim, Fedora-signed GRUB and a
+   Fedora-signed kernel, and the installed system uses the same chain.
+2. The live image boots to a text console and starts the Iceberg TUI installer
+   automatically. Select the disk, edition, filesystem, optional LUKS2
+   encryption, user, hostname, timezone and keyboard layout.
+3. The installer pulls the selected image, partitions the disk and runs
    `bootc install to-filesystem` plus `bootc install finalize` in one privileged
    container. Reboot when it finishes.
 
 UEFI is required by default. Legacy BIOS is available only by explicitly
-setting `allow_bios: true` in `installer/calamares/modules/iceberg-install.conf`;
-it is not a supported configuration.
+setting `"allow_bios": true` in an `iceberg-install` JSON configuration; it is
+not a supported configuration.
 
 See [docs/installation.md](docs/installation.md) for the full walkthrough and
 the non-interactive JSON schema.
@@ -106,9 +114,9 @@ build_files/                  package lists and image-time scripts
 rootfs/                       files shared by every installed variant
 rootfs-gnome/ rootfs-kde/     per-desktop configuration overlays
 rootfs-lxqt/
-rootfs-live/                  live-only files (autotest, installer service)
-installer/                    Calamares configuration and installer core
-scripts/build-live-iso.sh     rootless UEFI live ISO builder
+rootfs-live/                  live-only files (installer service, autotest)
+installer/                    TUI + non-interactive installer and shared core
+scripts/build-live-iso.sh     rootless UEFI Secure Boot live ISO builder
 tests/                        static validation, unit tests, QEMU harnesses
 docs/                         user and developer documentation
 ```

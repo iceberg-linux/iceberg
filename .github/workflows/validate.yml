@@ -2,7 +2,7 @@ name: Validate
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
   workflow_dispatch:
 
@@ -29,7 +29,11 @@ jobs:
         run: |
           find . -name '*.sh' -not -path './output/*' -print0 \
             | xargs -0 -r -n1 bash -n
-          for script in rootfs/usr/bin/iceberg-* rootfs-live/usr/libexec/iceberg/autotest-install; do
+          for script in \
+            rootfs/usr/bin/iceberg-* \
+            rootfs-live/usr/libexec/iceberg/autotest-install \
+            rootfs-live/usr/libexec/iceberg/tui-check \
+            build_files/live/usr/libexec/iceberg/live-installer; do
             bash -n "$script"
           done
 

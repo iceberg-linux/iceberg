@@ -136,8 +136,9 @@ RUN /usr/libexec/iceberg/finalize.sh \
 # ---------------------------------------------------------------------------
 # live — the Iceberg installer environment (not installed on target systems)
 #
-# This stage is consumed by scripts/build-live-iso.sh.  It deliberately uses a
-# lightweight desktop (LXQt) so the installer boots on low-memory machines.
+# This stage is consumed by scripts/build-live-iso.sh.  It is console-first:
+# the dialog installer starts on tty1, so no desktop, Xorg or display manager
+# is included.
 # ---------------------------------------------------------------------------
 FROM base AS live
 COPY build_files/live-packages.txt /tmp/iceberg-packages.txt
@@ -145,18 +146,20 @@ RUN grep -vE '^[[:space:]]*(#|$)' /tmp/iceberg-packages.txt \
       | xargs -r dnf install -y --setopt=install_weak_deps=True \
     && dnf clean all \
     && rm -f /tmp/iceberg-packages.txt
-COPY installer/calamares/ /etc/calamares/
-COPY installer/iceberg_install.py /etc/calamares/modules/iceberg-install/iceberg_install.py
 COPY installer/iceberg_install.py /usr/libexec/iceberg/iceberg_install.py
-# Calamares only loads Python job modules from its module search path, not from
-# /etc/calamares/modules (that directory holds the *config* files).  Without
-# this the GUI dies at startup with 'Module "iceberg-install" not found'.
-COPY installer/calamares/modules/iceberg-install/ /usr/lib64/calamares/modules/iceberg-install/
-COPY installer/iceberg_install.py /usr/lib64/calamares/modules/iceberg-install/iceberg_install.py
+COPY installer/iceberg_tui.py /usr/libexec/iceberg/iceberg_tui.py
 COPY installer/iceberg-install /usr/bin/iceberg-install
+COPY installer/iceberg-tui /usr/bin/iceberg-tui
 COPY build_files/live/ /
 COPY rootfs-live/ /
-RUN chmod 0755 /usr/bin/iceberg-install /usr/libexec/iceberg/iceberg_install.py \
+RUN chmod 0755 \
+        /usr/bin/iceberg-install \
+        /usr/bin/iceberg-tui \
+        /usr/libexec/iceberg/iceberg_install.py \
+        /usr/libexec/iceberg/iceberg_tui.py \
+        /usr/libexec/iceberg/live-installer \
+        /usr/libexec/iceberg/autotest-install \
+        /usr/libexec/iceberg/tui-check \
     && /usr/libexec/iceberg/build-live.sh
 COPY build_files/finalize.sh /usr/libexec/iceberg/finalize.sh
 RUN /usr/libexec/iceberg/finalize.sh \
