@@ -19,6 +19,15 @@ jobs:
     permissions:
       contents: read
       packages: write
+    # GITHUB_TOKEN can push to GHCR only when the package is linked to this
+    # repository.  If an organization package already exists without that
+    # link, the token gets HTTP 403 while checking blobs.  Set the optional
+    # GHCR_TOKEN secret (classic PAT with write:packages) to publish with a
+    # token that is not tied to the repository link; GHCR_USER defaults to the
+    # workflow actor.
+    env:
+      GHCR_USER: ${{ secrets.GHCR_USER || github.actor }}
+      GHCR_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
     strategy:
       fail-fast: false
       matrix:
@@ -60,7 +69,7 @@ jobs:
 
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+        run: echo "$GHCR_TOKEN" | podman login ghcr.io -u "$GHCR_USER" --password-stdin
 
       - name: Push ${{ matrix.target }}
         if: github.event_name != 'pull_request'
@@ -68,8 +77,20 @@ jobs:
           short="${BUILD_ID:0:12}"
           podman tag "localhost/${{ matrix.image }}:$VERSION" "$REGISTRY/${{ matrix.image }}:$VERSION"
           podman tag "localhost/${{ matrix.image }}:$VERSION" "$REGISTRY/${{ matrix.image }}:$VERSION-$short"
-          podman push "$REGISTRY/${{ matrix.image }}:$VERSION"
-          podman push "$REGISTRY/${{ matrix.image }}:$VERSION-$short"
+          push_image() {
+            local ref="$1" output
+            if output=$(podman push --retry 2 --retry-delay 5s "$ref" 2>&1); then
+              printf '%s\n' "$output"
+              return 0
+            fi
+            printf '%s\n' "$output"
+            if printf '%s\n' "$output" | grep -qE 'StatusCode: (401|403)|denied'; then
+              echo "::error::GHCR denied the push to $ref. Link the package to this repository (Package settings -> Manage Actions access -> Write), or set the GHCR_TOKEN secret to a classic PAT with write:packages."
+            fi
+            return 1
+          }
+          push_image "$REGISTRY/${{ matrix.image }}:$VERSION"
+          push_image "$REGISTRY/${{ matrix.image }}:$VERSION-$short"
 
       # New GHCR packages default to private.  Iceberg images must be pullable
       # without credentials, so make the package public and then prove it with
@@ -78,7 +99,7 @@ jobs:
       - name: Verify anonymous pull
         if: github.event_name != 'pull_request'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           if ! skopeo inspect --no-creds \
               "docker://$REGISTRY/${{ matrix.image }}:$VERSION" >/dev/null 2>&1; then

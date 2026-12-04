@@ -32,6 +32,31 @@ Build arguments:
 | `BUILD_ID` | `rolling` | Build identifier |
 | `REVISION` | `unknown` | Source revision |
 
+## Publishing images
+
+`build.yml` publishes the four variants to GHCR on every push to `master` (and
+on `v*` tags). It logs in with `GITHUB_TOKEN`, which has `packages: write`, and
+then verifies that each image can be pulled anonymously.
+
+GHCR packages are scoped to the organization, not to the repository. If a
+package with the target name already exists but is not linked to this
+repository, the workflow token receives HTTP 403 while checking whether a blob
+already exists, even though the build and lint steps succeeded. Fix that in
+the package settings:
+
+1. Open `https://github.com/orgs/iceberg-linux/packages/container/<name>/settings`.
+2. Under **Manage Actions access**, add `iceberg-linux/iceberg` with the
+   **Write** role (repeat for all four image names).
+3. Re-run the failed workflow.
+
+Alternatively, delete the stale package and let the workflow recreate it. As a
+fallback, create a classic personal access token with `write:packages` and add
+it as the `GHCR_TOKEN` repository secret; the workflow uses it instead of
+`GITHUB_TOKEN`. `GHCR_USER` defaults to the workflow actor.
+
+A 403 is not transient: retrying the same push without fixing the package
+access fails the same way.
+
 ## Repository conventions
 
 - `build_files/*-packages.txt` contains one package or comps group per line.
