@@ -99,13 +99,21 @@ jobs:
       - name: Verify anonymous pull
         if: github.event_name != 'pull_request'
         env:
-          GH_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+          # Try the job token first: it carries packages: write for packages
+          # linked to this repository and is not limited by a PAT's scopes.
+          # Fall back to the optional publishing PAT.
+          GITHUB_TOKEN_VALUE: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_TOKEN_VALUE: ${{ secrets.GHCR_TOKEN }}
         run: |
           if ! skopeo inspect --no-creds \
               "docker://$REGISTRY/${{ matrix.image }}:$VERSION" >/dev/null 2>&1; then
-            gh api -X PATCH \
-              "/orgs/${{ github.repository_owner }}/packages/container/${{ matrix.image }}" \
-              -f visibility=public >/dev/null || true
+            for token in "$GITHUB_TOKEN_VALUE" "$GHCR_TOKEN_VALUE"; do
+              if [ -n "$token" ] && GH_TOKEN="$token" gh api -X PATCH \
+                  "/orgs/${{ github.repository_owner }}/packages/container/${{ matrix.image }}" \
+                  -f visibility=public >/dev/null 2>&1; then
+                break
+              fi
+            done
             skopeo inspect --no-creds \
               "docker://$REGISTRY/${{ matrix.image }}:$VERSION" >/dev/null
           fi
