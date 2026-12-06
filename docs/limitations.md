@@ -53,11 +53,15 @@ limitations are real and are not hidden behind marketing language.
   not start a graphical desktop, regardless of the edition being installed.
 - The installer pulls the selected image into live storage before installing.
   The live root is RAM-backed, so the live session needs enough memory to stage
-  the image (roughly 6–8 GiB is comfortable). The installed system itself is
-  much lighter; the console and LXQt variants run in far less.
+  the image: 8 GiB for the console edition, 12 GiB for LXQt or GNOME and 16 GiB
+  for KDE. The installed system itself is much lighter; the console and LXQt
+  variants run in far less. The automated harness keeps the container store on
+  a scratch disk, so its 4 GiB guests do not reflect the real requirement.
 - If the live session runs out of space during the pull, the installer reports
   it explicitly. Booting with more RAM or using the automated harness's scratch
   disk avoids it; the target disk is not written until the image is staged.
+  Import scratch files are kept on the target, so a later "no space left"
+  message means the target disk is too small.
 - The installer's automated test mode reads a small `ICBAUTOTEST` volume; it
   is shipped in the live image and is intended only for automated testing.
 

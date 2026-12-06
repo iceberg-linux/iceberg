@@ -8,21 +8,23 @@ current mainstream distributions feel slow.
 | Variant | Minimum RAM | Recommended RAM | Disk |
 | --- | --- | --- | --- |
 | Console | 1 GB | 2 GB | 20 GB |
-| LXQt | 2 GB | 2–4 GB | 20 GB |
-| GNOME | 4 GB | 8 GB | 25 GB |
-| KDE Plasma | 4 GB | 8 GB | 25 GB |
+| LXQt | 2 GB | 2–4 GB | 40 GB |
+| GNOME | 4 GB | 8 GB | 40 GB |
+| KDE Plasma | 4 GB | 8 GB | 40 GB |
 
 The running system requirements above are separate from the live installer.
 The live ISO boots to a text console and runs the dialog installer; no graphical
-session is needed. The installer pulls the chosen image into live storage before
-installing, and the live root is RAM-backed, so 6–8 GiB of RAM is recommended
-while installing. On a machine with less RAM, attach a scratch disk and the
-automated test harness mode keeps the container store on that disk. The
-installed system itself runs comfortably in the minimum figures above.
+session is needed. The installer downloads the chosen image into live storage
+before installing, and the live root is RAM-backed, so the live session needs
+room for that image: 8 GiB of RAM for the console edition, 12 GiB for LXQt or
+GNOME and 16 GiB for KDE. The automated test harness keeps the container store
+on a scratch disk instead. The installed system itself runs comfortably in the
+minimum figures above.
 
-The installer requires 20 GiB of free space. An update needs room for a second
-deployment; `iceberg-update` refuses to start with less than 2 GiB free on
-`/sysroot`.
+The installer requires 20 GiB of free space; 40 GiB is recommended for the
+desktop editions because the image is staged on the target while it is
+imported. An update needs room for a second deployment; `iceberg-update`
+refuses to start with less than 2 GiB free on `/sysroot`.
 
 ## Firmware and boot
 
