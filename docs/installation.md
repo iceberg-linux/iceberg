@@ -65,8 +65,9 @@ step where that is safe.
     partitions it, creates the filesystem, optionally formats and opens the
     LUKS2 container, runs `bootc install to-filesystem`, writes
     hostname/timezone/locale/keyboard, creates the user, configures crypttab and
-    the dracut `crypt` module when encryption is enabled, rebuilds the installed
-    initramfs, and finalizes the deployment.
+    the `rd.luks.name` kernel argument when encryption is enabled, and finalizes
+    the deployment. The image's generic initramfs already provides the LUKS
+    unlock, so no initramfs rebuild is needed.
 11. **Finish** — remove the installation medium and reboot.
 
 If a step fails, the installer shows the error, writes the full log to
@@ -174,7 +175,7 @@ line.
 ## After installation
 
 - The installed system boots into the selected desktop (or a text console).
-- With LUKS2, enter the passphrase at the dracut prompt.
+- With LUKS2, enter the passphrase at the boot prompt.
 - `iceberg-status` shows the active and previous deployments.
 - `iceberg-update` stages updates; see [updates.md](updates.md).
 - The first boot may take longer while systemd presets and Flatpak metadata are

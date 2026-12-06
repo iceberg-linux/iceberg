@@ -96,8 +96,9 @@ The installer:
 5. Runs `bootc install to-filesystem` and `bootc install finalize` inside one
    privileged podman container, sharing a mount namespace.
 6. Writes hostname, timezone, locale, keyboard, user and password into the new
-   deployment through `bootc install mount`; with LUKS it also writes crypttab,
-   enables the dracut `crypt` module and rebuilds the installed initramfs.
+   deployment through `bootc install mount`; with LUKS it also writes crypttab
+   and adds `rd.luks.name` to the kernel command line. The image's generic
+   initramfs already contains `crypt`, so no initramfs rebuild is needed.
 
 Keep this flow. Splitting the bootc calls across namespaces can leave a target
 half-configured.

@@ -49,9 +49,10 @@ entry: the ostree/composefs stateroot owns `/var`. Compression is `zstd:1` with
 mounts `@root` using `rootflags=subvol=@root`.
 
 Optional LUKS2 encryption wraps the root partition. The installer opens the
-container as `/dev/mapper/iceberg-root`, writes `/etc/crypttab`, enables the
-dracut `crypt` module and rebuilds the installed initramfs, so the passphrase
-prompt appears before the root filesystem is mounted.
+container as `/dev/mapper/iceberg-root`, writes `/etc/crypttab` and adds
+`rd.luks.name=<uuid>=iceberg-root`; the image's generic initramfs already
+contains `crypt`, so the passphrase prompt appears before the root filesystem is
+mounted without an initramfs rebuild.
 
 ## Build
 
