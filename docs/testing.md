@@ -143,7 +143,7 @@ passing unless the command actually completed successfully.
 | 2026-12-06 | QEMU LUKS2 install + boot (build 18) | `REGISTRY=localhost:5000 tests/qemu/luks-test.sh` | pass (`LUKS2 enabled`; one passphrase prompt; `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`) |
 | 2026-12-06 | QEMU Secure Boot install + boot (build 18) | `REGISTRY=localhost:5000 tests/qemu/secureboot-test.sh` | pass (`ICEBERG-SECUREBOOT-ON`, `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`) |
 | 2026-12-06 | QEMU TUI auto-start (build 18) | `tests/qemu/tui-test.sh` | pass (`ICEBERG-TUI-CHECK: OK: TUI installer started on tty1`) |
-| 2026-12-06 | Anonymous GHCR pulls | `skopeo inspect --no-creds docker://ghcr.io/iceberg-linux/<image>:45` | pass for `iceberg`, `iceberg-kde`, `iceberg-lxqt` and `iceberg-console` (revision `f8aa2c0edd1e`) |
+| 2026-12-06 | Anonymous GHCR pulls | `skopeo inspect --no-creds docker://ghcr.io/iceberg-linux/<image>:45` | pass for `iceberg`, `iceberg-kde`, `iceberg-lxqt` and `iceberg-console` (revision `318dc91ae55b`) |
 | 2026-12-06 | QEMU update + rollback | `DESKTOP=lxqt tests/qemu/update-test.sh` | not run in this release cycle |
 
 The QEMU rows above all used the build-18 ISO
