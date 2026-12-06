@@ -78,12 +78,17 @@ jobs:
           podman tag "localhost/${{ matrix.image }}:$VERSION" "$REGISTRY/${{ matrix.image }}:$VERSION"
           podman tag "localhost/${{ matrix.image }}:$VERSION" "$REGISTRY/${{ matrix.image }}:$VERSION-$short"
           push_image() {
-            local ref="$1" output
-            if output=$(podman push --retry 2 --retry-delay 5s "$ref" 2>&1); then
+            local ref="$1" output attempt
+            for attempt in 1 2 3; do
+              if output=$(podman push "$ref" 2>&1); then
+                printf '%s\n' "$output"
+                return 0
+              fi
               printf '%s\n' "$output"
-              return 0
-            fi
-            printf '%s\n' "$output"
+              if [ "$attempt" -lt 3 ]; then
+                sleep 5
+              fi
+            done
             if printf '%s\n' "$output" | grep -qE 'StatusCode: (401|403)|denied'; then
               echo "::error::GHCR denied the push to $ref. Link the package to this repository (Package settings -> Manage Actions access -> Write), or set the GHCR_TOKEN secret to a classic PAT with write:packages."
             fi
