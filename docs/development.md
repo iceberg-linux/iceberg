@@ -35,8 +35,10 @@ Build arguments:
 ## Publishing images
 
 `build.yml` publishes the four variants to GHCR on every push to `master` (and
-on `v*` tags). It logs in with `GITHUB_TOKEN`, which has `packages: write`, and
-then verifies that each image can be pulled anonymously.
+on `v*` tags). It logs in with `GITHUB_TOKEN`, which has `packages: write`,
+pushes the image, and then verifies that it can be pulled anonymously. If the
+job token is refused, it re-logs in with the optional `GHCR_TOKEN` secret and
+retries before failing.
 
 GHCR packages are scoped to the organization, not to the repository. If a
 package with the target name already exists but is not linked to this
@@ -57,11 +59,11 @@ it as the `GHCR_TOKEN` repository secret; the workflow uses it instead of
 A 403 is not transient: retrying the same push without fixing the package
 access fails the same way.
 
-New packages default to private. The workflow tries to make them public with
-the API, but changing visibility requires package admin rights; if the
-anonymous verification step fails with `unauthorized`, open the same package
-settings page and use **Change visibility → Public** (repeat for all four
-images). Verify without any registry login:
+New packages default to private. GitHub does not expose an API for changing an
+organization package's visibility, so open the same package settings page and
+use **Change visibility → Public** (repeat for all four images). The workflow's
+anonymous check then verifies the result and fails with a clear message if a
+package is still private. Verify without any registry login:
 
 ```sh
 skopeo inspect --no-creds docker://ghcr.io/iceberg-linux/iceberg:45

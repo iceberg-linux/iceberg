@@ -83,13 +83,26 @@ passed on a small FAT volume labelled `ICBAUTOTEST` rather than on the
 kernel command line, because a firmware boot has no custom `-append` line. A
 third virtio disk is attached for the live session's container storage, so the
 multi-gigabyte image pull does not have to fit in the RAM-backed live overlay.
+The installer also binds a directory on the freshly formatted target over the
+live `/var/tmp` while bootc imports the image, because containers/image stages
+large blobs there regardless of `TMPDIR` and bootc mirrors the host's
+`/var/tmp` into its install namespace. Without that bind, importing a desktop
+image exhausts the live RAM overlay even when the target has free space.
 It verifies:
 
 - the installer reports `OK: installation finished`,
 - the installed system reaches a login prompt,
 - `iceberg-status` runs,
 - the test user is in the `wheel` group and can use `sudo` with the account
-  password.
+  password,
+- the firmware boot entry is named `Iceberg Linux` and no `Fedora` entry
+  remains.
+
+The harness copies the pristine OVMF variables file before every install so a
+boot entry left by an earlier run cannot make the boot-label check pass or fail
+for the wrong reason. `efibootmgr` cannot relabel an existing entry (`-L` is
+only applied with `-c` or `-B`), so the installer creates the Iceberg entry
+first and deletes the Fedora one only after the new entry is visible.
 
 `update-test.sh` additionally builds two image revisions, pushes them to a local
 registry, installs the first, switches to the second with `bootc switch`,
@@ -119,15 +132,23 @@ passing unless the command actually completed successfully.
 
 | Date | Check | Command | Result |
 | --- | --- | --- | --- |
-| 2026-11-30 | Static validation | `python3 tests/validate.py` | pass (10 checks) |
-| 2026-11-30 | Installer unit tests | `python3 -m unittest discover -s tests -v` | pass (24 tests) |
-| 2026-11-30 | Shell/Python syntax | `bash -n`, `py_compile` | pass |
-| 2026-11-30 | Image build (`console`) | `podman build --target console ...` | see build log |
-| 2026-11-30 | `bootc container lint` | `just lint` | pending |
-| 2026-12-01 | Live ISO build | `scripts/build-live-iso.sh` | pass (2.3 G, label `ICEBERG-LIVE`) |
-| 2026-11-30 | QEMU live boot | `tests/qemu/run-live.sh` | pending |
-| 2026-11-30 | QEMU install + boot | `tests/qemu/install-test.sh` | pending |
-| 2026-11-30 | QEMU update + rollback | `tests/qemu/update-test.sh` | pending |
+| 2026-12-06 | Static validation | `python3 tests/validate.py` | pass (15 checks) |
+| 2026-12-06 | Installer unit tests | `python3 -m unittest discover -s tests -v` | pass (56 tests) |
+| 2026-12-06 | Shell/Python syntax | `bash -n`, `py_compile` | pass |
+| 2026-12-06 | Live ISO build | `just iso` | pass (1.6 G, label `ICEBERG-LIVE`, sha256 `6251c43c1e9ddad6bb814e3260a45bffbd34508ffda2fa24f4a15a6e7aecbe35`) |
+| 2026-12-06 | QEMU LXQt install + boot (build 18) | `DESKTOP=lxqt REGISTRY=localhost:5000 tests/qemu/install-test.sh` | pass (`ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`, `ICEBERG-WALLPAPER-OK`) |
+| 2026-12-06 | QEMU GNOME install + boot (build 18) | `DESKTOP=gnome REGISTRY=localhost:5000 tests/qemu/install-test.sh` | pass (`ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`, `ICEBERG-WALLPAPER-OK`) |
+| 2026-12-06 | QEMU console install + boot (build 18) | `DESKTOP=console REGISTRY=localhost:5000 tests/qemu/install-test.sh` | pass (`ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`) |
+| 2026-12-06 | QEMU KDE install + boot (build 18) | `DESKTOP=kde REGISTRY=localhost:5000 tests/qemu/install-test.sh` | install pass; boot assertions pass in a boot-only rerun after the harness shutdown timeout was raised (`ICEBERG-WALLPAPER-OK` and the same markers) |
+| 2026-12-06 | QEMU LUKS2 install + boot (build 18) | `REGISTRY=localhost:5000 tests/qemu/luks-test.sh` | pass (`LUKS2 enabled`; one passphrase prompt; `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`) |
+| 2026-12-06 | QEMU Secure Boot install + boot (build 18) | `REGISTRY=localhost:5000 tests/qemu/secureboot-test.sh` | pass (`ICEBERG-SECUREBOOT-ON`, `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`) |
+| 2026-12-06 | QEMU TUI auto-start (build 18) | `tests/qemu/tui-test.sh` | pass (`ICEBERG-TUI-CHECK: OK: TUI installer started on tty1`) |
+| 2026-12-06 | Anonymous GHCR pulls | `skopeo inspect --no-creds docker://ghcr.io/iceberg-linux/<image>:45` | pass for `iceberg`, `iceberg-kde`, `iceberg-lxqt` and `iceberg-console` (revision `f8aa2c0edd1e`) |
+| 2026-12-06 | QEMU update + rollback | `DESKTOP=lxqt tests/qemu/update-test.sh` | not run in this release cycle |
+
+The QEMU rows above all used the build-18 ISO
+(`6251c43c1e9ddad6bb814e3260a45bffbd34508ffda2fa24f4a15a6e7aecbe35`). Earlier
+build-15 results were superseded by this run.
 
 ## Known test gaps
 

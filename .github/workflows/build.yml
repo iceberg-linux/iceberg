@@ -107,31 +107,15 @@ jobs:
             fi
           fi
 
-      # New GHCR packages default to private.  Iceberg images must be pullable
-      # without credentials, so make the package public and then prove it with
-      # an anonymous inspect.  If the visibility API is unavailable the job
-      # still fails unless anonymous access actually works.
+      # New GHCR packages default to private and GitHub has no API to change an
+      # organization package's visibility, so a human must set it once in the
+      # package settings.  Fail clearly instead of silently publishing a private
+      # image that users cannot pull.
       - name: Verify anonymous pull
         if: github.event_name != 'pull_request'
-        env:
-          # Try the job token first: it carries packages: write for packages
-          # linked to this repository and is not limited by a PAT's scopes.
-          # Fall back to the optional publishing PAT.
-          GITHUB_TOKEN_VALUE: ${{ secrets.GITHUB_TOKEN }}
-          GHCR_TOKEN_VALUE: ${{ secrets.GHCR_TOKEN }}
         run: |
           if ! skopeo inspect --no-creds \
               "docker://$REGISTRY/${{ matrix.image }}:$VERSION" >/dev/null 2>&1; then
-            for token in "$GITHUB_TOKEN_VALUE" "$GHCR_TOKEN_VALUE"; do
-              if [ -n "$token" ] && GH_TOKEN="$token" gh api -X PATCH \
-                  "/orgs/${{ github.repository_owner }}/packages/container/${{ matrix.image }}" \
-                  -f visibility=public >/dev/null 2>&1; then
-                break
-              fi
-            done
-            if ! skopeo inspect --no-creds \
-                "docker://$REGISTRY/${{ matrix.image }}:$VERSION" >/dev/null 2>&1; then
-              echo "::error::${{ matrix.image }} is still private. An organization owner must open the package settings and choose Change visibility -> Public."
-              exit 1
-            fi
+            echo "::error::${{ matrix.image }} is still private. Open https://github.com/orgs/${{ github.repository_owner }}/packages/container/${{ matrix.image }}/settings and choose Change visibility -> Public."
+            exit 1
           fi
