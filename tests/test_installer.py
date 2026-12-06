@@ -5,8 +5,10 @@ Run with: python3 -m unittest discover -s tests -v
 """
 
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -221,8 +223,11 @@ class ScriptTests(unittest.TestCase):
         )
         self.assertIn('UUID=%s none luks,discard', script)
         self.assertIn('LUKS_NAME=iceberg-root', script)
-        self.assertIn("90-iceberg-crypt.conf", script)
-        self.assertIn("dracut --force --no-hostonly --add crypt", script)
+        # The bootc image ships a generic initramfs with crypt support and
+        # mounts the deployment's /usr read-only, so the installer must not try
+        # to regenerate it there.
+        self.assertNotIn("90-iceberg-crypt.conf", script)
+        self.assertNotIn("dracut --force", script)
         # The LUKS passphrase itself is only used by the host-side cryptsetup.
         self.assertNotIn("encryption-passphrase", script)
 
@@ -262,8 +267,12 @@ class ScriptTests(unittest.TestCase):
         )
         text = " ".join(args)
         self.assertIn("--root-mount-spec /dev/mapper/iceberg-root", text)
-        self.assertIn("rd.luks.uuid=luks-uuid", text)
+        # rd.luks.name alone makes systemd-cryptsetup-generator create the
+        # unlock unit and the mapper-device dependency.  rd.luks.uuid would
+        # also trigger dracut's 70crypt udev rule, which double-escapes the
+        # dash and logs a spurious "unit not found" on every boot.
         self.assertIn("rd.luks.name=luks-uuid=iceberg-root", text)
+        self.assertNotIn("rd.luks.uuid=", text)
         self.assertIn("rootflags=subvol=@root", text)
 
 
@@ -293,7 +302,7 @@ class PullImageTests(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn("ran out of space", message)
         self.assertIn("RAM-backed", message)
-        self.assertIn("more memory", message)
+        self.assertIn("16 GiB (KDE)", message)
         self.assertIn("has not modified the target disk", message)
 
     def test_non_ghcr_skips_preflight(self):
@@ -360,46 +369,100 @@ class PasswordPolicyTests(unittest.TestCase):
 
 
 class BootEntryTests(unittest.TestCase):
-    def test_renames_only_the_entry_for_the_target_esp(self):
-        cfg = ii.InstallConfig(
+    def _config(self) -> "ii.InstallConfig":
+        return ii.InstallConfig(
             root="/mnt/target",
             disk="/dev/vda",
             image="example.invalid/iceberg:45",
             username="test",
             password="secret123",
         )
-        listing = (
-            "Boot0002* UEFI QEMU DVD-ROM QM00005\n"
-            "Boot0009* Fedora\tHD(1,GPT,1234-abcd-5678,0x800,0x200000)"
-            "/\\EFI\\fedora\\shimx64.efi\n"
-            "Boot000a* Fedora\tHD(1,GPT,ffff-eeee,0x800,0x200000)"
-            "/\\EFI\\fedora\\shimx64.efi\n"
-        )
+
+    def _run_with(self, listing: str, after_create: str | None = None):
         calls: list[list[str]] = []
+        created = False
 
         def fake_run(cmd, **kwargs):
+            nonlocal created
             calls.append([str(part) for part in cmd])
             if cmd[0] == "blkid":
                 return subprocess.CompletedProcess(
                     cmd, 0, stdout="1234-ABCD\n", stderr=""
                 )
             if cmd[0] == "efibootmgr" and cmd[1] == "-v":
-                return subprocess.CompletedProcess(cmd, 0, stdout=listing, stderr="")
+                text = listing
+                if created and after_create is not None:
+                    text = after_create
+                return subprocess.CompletedProcess(cmd, 0, stdout=text, stderr="")
+            if cmd[0] == "efibootmgr" and "-c" in cmd:
+                created = True
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with mock.patch.object(ii.shutil, "which", return_value="/usr/sbin/efibootmgr"), \
              mock.patch.object(ii.os.path, "isdir", return_value=True), \
              mock.patch.object(ii, "run", side_effect=fake_run), \
              mock.patch.object(ii, "log"):
-            ii._rename_efi_boot_entry(cfg)
+            ii._rename_efi_boot_entry(self._config())
+        return calls
 
-        self.assertIn(["efibootmgr", "-b", "0009", "-L", "Iceberg Linux"], calls)
+    def test_replaces_only_the_entry_for_the_target_esp(self):
+        target = (
+            "Boot0009* Fedora\tHD(1,GPT,1234-abcd-5678,0x800,0x200000)"
+            "/\\EFI\\fedora\\shimx64.efi\n"
+        )
+        other = (
+            "Boot000a* Fedora\tHD(1,GPT,ffff-eeee,0x800,0x200000)"
+            "/\\EFI\\fedora\\shimx64.efi\n"
+        )
+        listing = "Boot0002* UEFI QEMU DVD-ROM QM00005\n" + target + other
+        after = listing + (
+            "Boot000b* Iceberg Linux\tHD(1,GPT,1234-abcd-5678,0x800,0x200000)"
+            "/\\EFI\\fedora\\shimx64.efi\n"
+        )
+        calls = self._run_with(listing, after)
+
+        self.assertIn(
+            [
+                "efibootmgr",
+                "-c",
+                "-d",
+                "/dev/vda",
+                "-p",
+                "1",
+                "-L",
+                "Iceberg Linux",
+                "-l",
+                "\\EFI\\fedora\\shimx64.efi",
+            ],
+            calls,
+        )
+        self.assertIn(["efibootmgr", "-b", "0009", "-B"], calls)
         self.assertFalse(
             any(call[:3] == ["efibootmgr", "-b", "000a"] for call in calls)
         )
         self.assertFalse(
             any(call[:3] == ["efibootmgr", "-b", "0002"] for call in calls)
         )
+
+    def test_keeps_fedora_entry_when_firmware_drops_the_new_one(self):
+        listing = (
+            "Boot0009* Fedora\tHD(1,GPT,1234-abcd-5678,0x800,0x200000)"
+            "/\\EFI\\fedora\\shimx64.efi\n"
+        )
+        calls = self._run_with(listing, listing)
+
+        self.assertTrue(any("-c" in call for call in calls))
+        self.assertFalse(any(call[:3] == ["efibootmgr", "-b", "0009"] for call in calls))
+
+    def test_does_not_duplicate_an_existing_iceberg_entry(self):
+        listing = (
+            "Boot0009* Iceberg Linux\tHD(1,GPT,1234-abcd-5678,0x800,0x200000)"
+            "/\\EFI\\fedora\\shimx64.efi\n"
+        )
+        calls = self._run_with(listing)
+
+        self.assertFalse(any("-c" in call for call in calls))
+        self.assertFalse(any("-B" in call for call in calls))
 
 
 class PartitionTests(unittest.TestCase):
@@ -488,6 +551,104 @@ class PartitionTests(unittest.TestCase):
         self.assertTrue(any(call == "mount /dev/mapper/iceberg-root /mnt/target" for call in flat))
         self.assertTrue(any("mkfs.ext4 -F -L ICEBERG-BOOT /dev/vda2" in call for call in flat))
         self.assertTrue(any("mkfs.fat -F32 -n ICEBERG-ESP /dev/vda1" in call for call in flat))
+
+
+class PodmanInstallArgsTests(unittest.TestCase):
+    def test_container_var_tmp_is_not_bound(self):
+        # bootc mirrors the *live* /var/tmp into its own mount namespace, so a
+        # container-local bind of /var/tmp would be discarded.  The installer
+        # binds the target disk over the live /var/tmp instead; see
+        # InstallStagingTests.
+        cfg = ii.InstallConfig(
+            root="/mnt/target",
+            image="example.invalid/iceberg:45",
+            username="test",
+            password="secret123",
+        )
+        with tempfile.TemporaryDirectory() as state:
+            args = ii._podman_install_args(cfg, state)
+            self.assertFalse(any(str(part).endswith(":/var/tmp") for part in args))
+
+
+class InstallStagingTests(unittest.TestCase):
+    def test_bind_mounts_target_over_var_tmp(self):
+        # containers/image stages multi-gigabyte blobs in /var/tmp and bootc
+        # mirrors the live /var/tmp.  Staging them on the target disk keeps
+        # the live session's RAM overlay out of the import path.  bootc also
+        # requires the target root to contain only mount points, so the
+        # directory is bind-mounted onto itself as well.
+        with tempfile.TemporaryDirectory() as root:
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(ii, "run", side_effect=fake_run):
+                staging = ii._prepare_staging(root)
+
+            self.assertEqual(staging, os.path.join(root, ii.STAGING_DIRNAME))
+            self.assertTrue(os.path.isdir(staging))
+            self.assertEqual(
+                calls,
+                [
+                    ["mount", "--bind", staging, staging],
+                    ["mount", "--bind", staging, "/var/tmp"],
+                ],
+            )
+
+    def test_release_unmounts_and_removes(self):
+        with tempfile.TemporaryDirectory() as root:
+            staging = os.path.join(root, ii.STAGING_DIRNAME)
+            os.makedirs(staging)
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(ii, "run", side_effect=fake_run):
+                ii._release_staging(staging, root)
+
+            self.assertEqual(
+                calls,
+                [["umount", "/var/tmp"], ["umount", staging]],
+            )
+            self.assertFalse(os.path.exists(staging))
+
+    def test_release_tolerates_removed_directory(self):
+        # The target filesystem is not remounted when the directory is gone.
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(ii, "run", side_effect=fake_run):
+            ii._release_staging("/nonexistent/.iceberg-install-tmp", "/nonexistent")
+
+        self.assertEqual(
+            calls,
+            [
+                ["umount", "/var/tmp"],
+                ["umount", "/nonexistent/.iceberg-install-tmp"],
+            ],
+        )
+
+
+class LuksPassphraseTests(unittest.TestCase):
+    def test_key_file_contains_exact_passphrase(self):
+        # cryptsetup uses --key-file bytes literally.  A trailing newline
+        # would become part of the key and would not match the newline the
+        # interactive boot prompt strips.
+        with tempfile.TemporaryDirectory() as directory:
+            path = ii._write_passphrase("iceberg-test-passphrase", directory=directory)
+            try:
+                with open(path, "rb") as handle:
+                    self.assertEqual(handle.read(), b"iceberg-test-passphrase")
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            finally:
+                os.unlink(path)
 
 
 if __name__ == "__main__":

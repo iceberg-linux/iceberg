@@ -59,7 +59,10 @@ def main() -> int:
     ]
 
     log = open(args.log, "w", encoding="utf-8", errors="replace")
-    child = pexpect.spawn(cmd[0], cmd[1:], timeout=args.timeout, encoding="utf-8")
+    child = pexpect.spawn(
+        cmd[0], cmd[1:], timeout=args.timeout, encoding="utf-8",
+        codec_errors="replace",
+    )
     child.logfile = log
     prompt = r"[\$#] "
 
@@ -126,6 +129,8 @@ def main() -> int:
         sudo(
             "if efibootmgr | grep -Eq '^Boot[0-9A-Fa-f]{4}\\*? Fedora'; "
             "then echo ICEBERG-BOOT-LABEL-FEDORA; "
+            "elif ! efibootmgr | grep -q 'Iceberg Linux'; "
+            "then echo ICEBERG-BOOT-LABEL-MISSING; "
             "else echo ICEBERG-BOOT-LABEL-OK; fi",
             "ICEBERG-BOOT-LABEL-OK",
         )
@@ -155,10 +160,13 @@ def main() -> int:
                 )
 
         child.sendline("sudo -S -k systemctl poweroff")
-        index = child.expect([r"[Pp]assword.*:", pexpect.EOF], timeout=120)
+        # A full desktop system can take several minutes to stop services,
+        # unmount the (possibly encrypted) root and freeze the filesystem
+        # before QEMU exits.  Do not fail a green boot test on shutdown.
+        index = child.expect([r"[Pp]assword.*:", pexpect.EOF], timeout=args.timeout)
         if index == 0:
             child.sendline(args.password)
-        child.expect(pexpect.EOF, timeout=120)
+        child.expect(pexpect.EOF, timeout=max(args.timeout, 600))
         print("boot verification passed")
         return 0
     except (pexpect.TIMEOUT, pexpect.EOF) as exc:

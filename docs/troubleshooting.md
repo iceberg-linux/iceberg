@@ -83,8 +83,9 @@ bootc at a running system.
 
 ## "The target filesystem is too small"
 
-Iceberg requires 20 GiB. Use a larger disk or a larger root partition. The
-message reports the detected free space.
+Iceberg requires 20 GiB. Use a larger disk or a larger root partition; 40 GiB
+is recommended for the desktop editions because the image is staged on the
+target while it is imported. The message reports the detected free space.
 
 ## "Iceberg currently requires UEFI firmware"
 
@@ -153,11 +154,19 @@ and retry.
 ## "The live session ran out of space" during the image pull
 
 The live system keeps its writable layer in RAM. Iceberg sizes that layer to
-80% of RAM, so the machine needs enough memory to stage the image it installs:
-6–8 GiB is comfortable for every edition. A machine with less memory reports
-the ENOSPC condition explicitly instead of failing later, and the target disk
-has not been touched at that point. Boot the live medium with more memory and
-retry.
+80% of RAM and downloads the whole image there before partitioning, because a
+failed download must not leave a half-installed disk. The uncompressed images
+are roughly 3 GiB (console), 5.5 GiB (LXQt, GNOME) and 6.7 GiB (KDE), so the
+live session needs 8 GiB of RAM for console, 12 GiB for LXQt or GNOME and
+16 GiB for KDE. A machine with less memory reports the ENOSPC condition
+explicitly instead of failing later, and the target disk has not been touched
+at that point. Boot the live medium with more memory and retry.
+
+The multi-gigabyte import scratch files that bootc and containers/image write
+to `/var/tmp` are staged on the target disk for the duration of the install, so
+they do not consume live RAM. Errors later in the install that mention "no
+space left" therefore mean the target disk is too small, not that the machine
+needs more memory.
 
 During boot, dracut prints two misleading lines about
 `/run/initramfs/overlayfs` and `/run does not exist` when this sized overlay is
@@ -171,15 +180,21 @@ Check the installed deployment, not the live system:
 ```sh
 sudo bootc install mount --sysroot /sysroot --latest /mnt
 sudo cat /mnt/etc/crypttab
-sudo cat /mnt/etc/dracut.conf.d/90-iceberg-crypt.conf
 sudo umount -R /mnt
+cat /proc/cmdline
 ```
 
-`/etc/crypttab` must contain `iceberg-root UUID=...` and the dracut drop-in must
-add the `crypt` module. The kernel command line must contain
-`rd.luks.uuid=<uuid>` and `root=/dev/mapper/iceberg-root`. If the initramfs was
-not rebuilt, boot the live ISO, mount the deployment, and run
-`dracut --force --add crypt` inside a chroot.
+`/etc/crypttab` must contain `iceberg-root UUID=...`. The kernel command line
+must contain `rd.luks.name=<uuid>=iceberg-root` and
+`root=/dev/mapper/iceberg-root`. The bootc image's generic initramfs already
+contains `crypt`, `cryptsetup` and `dm-crypt`, so no initramfs rebuild is
+needed.
+
+Do not add `rd.luks.uuid` alongside `rd.luks.name` on current Fedora: dracut's
+`70crypt` udev rule double-escapes the dash in `iceberg-root` and logs
+`Failed to start systemd-cryptsetup@iceberg\\x2droot.service: Unit ... not
+found`. The generator-created unit still unlocks the disk, but removing
+`rd.luks.uuid` keeps the boot log clean.
 
 ## The installed system boots to a black screen
 

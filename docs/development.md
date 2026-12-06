@@ -57,6 +57,16 @@ it as the `GHCR_TOKEN` repository secret; the workflow uses it instead of
 A 403 is not transient: retrying the same push without fixing the package
 access fails the same way.
 
+New packages default to private. The workflow tries to make them public with
+the API, but changing visibility requires package admin rights; if the
+anonymous verification step fails with `unauthorized`, open the same package
+settings page and use **Change visibility → Public** (repeat for all four
+images). Verify without any registry login:
+
+```sh
+skopeo inspect --no-creds docker://ghcr.io/iceberg-linux/iceberg:45
+```
+
 ## Repository conventions
 
 - `build_files/*-packages.txt` contains one package or comps group per line.

@@ -58,6 +58,8 @@ ENCRYPTION_NAME = "iceberg-root"
 ESP_SIZE_MIB = 1024
 BOOT_SIZE_MIB = 1024
 DEFAULT_TARGET = "/mnt/target"
+STAGING_DIRNAME = ".iceberg-install-tmp"
+
 
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 HOSTNAME_RE = re.compile(
@@ -367,14 +369,19 @@ def crypttab_line(luks_uuid: str, name: str = ENCRYPTION_NAME) -> str:
     return f"{name} UUID={luks_uuid} none luks,discard"
 
 
-def _write_passphrase(passphrase: str) -> str:
-    fd, path = tempfile.mkstemp(prefix="iceberg-luks-", dir="/run")
+def _write_passphrase(passphrase: str, directory: str = "/run") -> str:
+    """Write the passphrase to a private key file.
+
+    cryptsetup treats the bytes of ``--key-file`` literally.  Adding a
+    trailing newline would make it part of the LUKS key, while the
+    interactive boot prompt strips the newline the user types.  Write the
+    exact passphrase so the installer and the boot prompt agree.
+    """
+    fd, path = tempfile.mkstemp(prefix="iceberg-luks-", dir=directory)
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(passphrase)
-            if not passphrase.endswith("\n"):
-                handle.write("\n")
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(passphrase.encode("utf-8"))
     except BaseException:
         os.unlink(path)
         raise
@@ -623,10 +630,12 @@ def pull_image(image: str, retries: int = 2) -> None:
         if "no space left" in str(exc).lower():
             raise InstallError(
                 "The live session ran out of space while downloading the image.\n\n"
-                "The live root is RAM-backed, so the download needs several\n"
-                "gigabytes of free memory even though the target disk is large.\n"
-                "Boot the live medium with more memory (6-8 GiB is recommended)\n"
-                "and retry.  The installer has not modified the target disk.\n\n"
+                "The live root is RAM-backed and must hold the whole image\n"
+                "before partitioning.  Iceberg images use about 3 GiB\n"
+                "(console), 5.5 GiB (LXQt, GNOME) or 6.7 GiB (KDE) uncompressed,\n"
+                "and the live overlay is 80% of RAM.  Boot the live medium with\n"
+                "8 GiB (console), 12 GiB (LXQt/GNOME) or 16 GiB (KDE) and retry.\n"
+                "The installer has not modified the target disk.\n\n"
                 f"{exc}"
             ) from exc
         raise
@@ -753,11 +762,6 @@ chmod 0644 "$MNT/etc/fstab"
 if [ -n "$LUKS_UUID" ]; then
     printf '%s UUID=%s none luks,discard\\n' "$LUKS_NAME" "$LUKS_UUID" > "$MNT/etc/crypttab"
     chmod 0600 "$MNT/etc/crypttab"
-    install -d -m 0755 "$MNT/etc/dracut.conf.d"
-    cat > "$MNT/etc/dracut.conf.d/90-iceberg-crypt.conf" <<'DRACUT'
-# Iceberg: encrypted root support (installed by the installer).
-add_dracutmodules+=" crypt "
-DRACUT
 fi
 
 # --- home subvolume ---------------------------------------------------------
@@ -806,34 +810,10 @@ passwd -R "$MNT" -l root >/dev/null 2>&1 || true
 # --- machine identity and final checks --------------------------------------
 systemd-machine-id-setup --root="$MNT" >/dev/null 2>&1 || true
 
-if [ -n "$LUKS_UUID" ]; then
-    declare -a BINDS=()
-    for d in proc sys dev; do
-        if ! mountpoint -q "$MNT/$d"; then
-            mount --rbind "/$d" "$MNT/$d"
-            BINDS+=("$MNT/$d")
-        fi
-    done
-    if [ -x "$MNT/usr/bin/dracut" ]; then
-        KVER="$(ls "$MNT/usr/lib/modules" | sort -V | tail -n1)"
-        if [ -z "$KVER" ]; then
-            echo "iceberg-install: no kernel found in the target image" >&2
-            exit 1
-        fi
-        # bootc stores the initramfs next to the kernel under /usr/lib/modules,
-        # not in /boot.  Pass the image path and kernel version explicitly and
-        # keep the initramfs generic (host-only would bake in the live machine).
-        chroot "$MNT" /usr/bin/dracut --force --no-hostonly --add crypt \
-            "/usr/lib/modules/$KVER/initramfs.img" "$KVER"
-        test -s "$MNT/usr/lib/modules/$KVER/initramfs.img"
-    else
-        echo "iceberg-install: dracut not found in the target image" >&2
-        exit 1
-    fi
-    for m in "${{BINDS[@]}}"; do
-        umount -R "$m" || true
-    done
-fi
+# Encryption needs no initramfs rebuild here: the bootc image ships a generic
+# initramfs that already contains crypt/cryptsetup/dm-crypt, and bootc mounts
+# the deployment's /usr read-only (by design).  The rd.luks.name karg added by
+# the installer is what systemd-cryptsetup-generator consumes at boot.
 
 bootc install finalize "$ROOT"
 sync
@@ -861,6 +841,11 @@ def _podman_install_args(cfg: "InstallConfig", state_dir: str) -> list[str]:
         "-v",
         f"{state_dir}:/run/iceberg:ro",
     ]
+    # containers/image stages big blobs in /var/tmp regardless of TMPDIR, and
+    # bootc mirrors the live system's /var/tmp into its own mount namespace.
+    # The installer therefore binds a directory on the target disk over the
+    # *live* /var/tmp before starting this container; see _prepare_staging().
+    # A container-local /var/tmp bind would be discarded by that mirror.
     # Let bootc inside the container see host registry overrides (for example
     # a local plain-HTTP test registry).  The live system writes these files
     # before invoking the installer.
@@ -902,11 +887,12 @@ def _bootc_install_args(
     if flags:
         args.extend(["--karg", f"rootflags={flags}"])
     if luks_uuid:
-        # dracut unlocks the LUKS container early; root= then points at the
-        # mapper device (see --root-mount-spec above).  rd.luks.name pins the
-        # mapper name to the crypttab name so root=/dev/mapper/iceberg-root
-        # resolves even if the initramfs does not run the crypttab generator.
-        args.extend(["--karg", f"rd.luks.uuid={luks_uuid}"])
+        # systemd-cryptsetup-generator turns rd.luks.name into a
+        # systemd-cryptsetup@... service and makes the mapper device require
+        # it, so root=/dev/mapper/iceberg-root waits for the unlock.  Do not
+        # also pass rd.luks.uuid: dracut's 70crypt udev rule then tries to
+        # start a double-escaped unit name (iceberg\\x2droot) that systemd
+        # never created and logs a spurious failure on every encrypted boot.
         args.extend(["--karg", f"rd.luks.name={luks_uuid}={cfg.luks_name}"])
     for karg in cfg.extra_kargs:
         args.extend(["--karg", karg])
@@ -1031,6 +1017,74 @@ def _check_target_empty(root: str) -> None:
                 "The target root already contains an operating system. "
                 "Reformat the root filesystem before installing."
             )
+
+
+def _prepare_staging(root: str) -> str:
+    """Move the live session's /var/tmp onto the target disk.
+
+    bootc mirrors the host's /var/tmp into its install namespace because it
+    may create files as large as the container image there, and
+    containers/image deliberately stages large blobs in /var/tmp rather than
+    /tmp (see its internal/tmpdir package).  On the live ISO /var/tmp is part
+    of the RAM-backed overlay, so importing a desktop image can exhaust
+    memory even when the target disk has plenty of room.
+
+    The target has just been formatted and is where the image is going
+    anyway.  Bind a directory on it over /var/tmp for the rest of the
+    install, then unmount it in :func:`_release_staging`.  The directory is
+    also bind-mounted onto itself: bootc refuses a target root that contains
+    anything but mount points, and a bind mount makes the directory count as
+    a mount point while keeping its data on the target filesystem.
+    """
+    staging = os.path.join(root, STAGING_DIRNAME)
+    os.makedirs(staging, mode=0o700, exist_ok=True)
+    try:
+        run(["mount", "--bind", staging, staging])
+        run(["mount", "--bind", staging, "/var/tmp"])
+    except InstallError:
+        try:
+            run(["umount", staging], capture=True)
+        except InstallError:
+            pass
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    free = shutil.disk_usage(staging).free
+    log(f"Staging large image files on the target disk ({free / 1024**3:.1f} GiB free)")
+    return staging
+
+
+def _release_staging(staging: str | None, root: str) -> None:
+    """Undo :func:`_prepare_staging`, restoring the live /var/tmp."""
+    if not staging:
+        return
+    for mountpoint in ("/var/tmp", staging):
+        try:
+            run(["umount", mountpoint], capture=True)
+        except InstallError as exc:
+            # The live session is about to end, but never fail silently: a
+            # stuck mount would be surprising for anyone who retries.
+            log(f"Warning: could not unmount {mountpoint}: {exc}")
+    if not os.path.lexists(staging):
+        # The install container may have removed it already.
+        return
+    try:
+        os.rmdir(staging)
+        return
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        # bootc finalize remounts the target read-only, so removing the
+        # directory can fail with EROFS.  Reopen the filesystem briefly.
+        log(f"Staging directory still present ({exc}); remounting the target")
+    try:
+        run(["mount", "-o", "remount,rw", root], capture=True)
+        shutil.rmtree(staging)
+        run(["mount", "-o", "remount,ro", root], capture=True)
+    except (InstallError, OSError) as exc:
+        log(
+            "Warning: could not remove the install staging directory "
+            f"{staging}: {exc}"
+        )
 
 
 def _validate_account_password(username: str, password: str) -> None:
@@ -1160,6 +1214,7 @@ def install(
         log(f"LUKS2 enabled on {cfg.disk} (mapper {root_spec})")
 
     state_dir = tempfile.mkdtemp(prefix="iceberg-install-state-")
+    staging: str | None = None
     try:
         os.chmod(state_dir, 0o700)
         script = _finalize_script(cfg, fstab, root_spec, btrfs, luks_uuid)
@@ -1192,26 +1247,58 @@ def install(
         os.chmod(wrapper_path, 0o700)
         args[-1] = "/run/iceberg/run.sh"
 
+        staging = _prepare_staging(cfg.root)
         progress(0.45)
-        run(args)
+        try:
+            run(args)
+        except InstallError as exc:
+            if "no space left" in str(exc).lower():
+                raise InstallError(
+                    "The installation ran out of space while importing the "
+                    "image.\n\n"
+                    "The target needs room for the image, the temporary copy "
+                    "used during import and the deployment.  Use a larger "
+                    "target disk (40 GiB or more for a desktop edition).\n\n"
+                    f"{exc}"
+                ) from exc
+            raise
         _rename_efi_boot_entry(cfg)
         progress(0.95)
     finally:
+        _release_staging(staging, cfg.root)
         shutil.rmtree(state_dir, ignore_errors=True)
 
     progress(1.0)
     log("Installation complete.")
 
 
+def _efi_boot_entries(listing: str, partuuid: str) -> list[tuple[str, str, str]]:
+    """Return (bootnum, label, loader) for entries pointing at ``partuuid``."""
+    entries: list[tuple[str, str, str]] = []
+    for line in listing.splitlines():
+        if partuuid.lower() not in line.lower():
+            continue
+        match = re.match(r"Boot([0-9A-Fa-f]{4})\*?\s+(.*?)\t(.*)$", line)
+        if not match:
+            continue
+        bootnum, label, device_path = match.groups()
+        loader = re.search(r"(\\EFI\\[^\s]*)$", device_path, re.IGNORECASE)
+        if loader:
+            entries.append((bootnum, label.strip(), loader.group(1)))
+    return entries
+
+
 def _rename_efi_boot_entry(cfg: "InstallConfig") -> None:
     """Give the firmware boot entry the Iceberg name.
 
     bootc/bootupd creates the UEFI entry with the label ``Fedora`` even when
-    the image is branded differently.  The entry's device path and loader are
-    correct, so only the human-visible label needs fixing.  This runs on the
-    live system, which has efivarfs mounted; the install container does not.
-    A firmware that refuses the update must not fail an otherwise complete
-    installation, so failures are reported and skipped.
+    the image is branded differently.  ``efibootmgr`` cannot change the label
+    of an existing entry (its ``-L`` option only applies to ``-c``/``-B`` and
+    is silently ignored with ``-b``), so create an identical entry named
+    ``Iceberg Linux`` first and only then delete the Fedora one.  If the
+    firmware drops the new entry, the old one is left in place so the machine
+    stays bootable.  This runs on the live system, which has efivarfs mounted;
+    the install container does not.
     """
     if not cfg.disk or shutil.which("efibootmgr") is None:
         return
@@ -1236,19 +1323,63 @@ def _rename_efi_boot_entry(cfg: "InstallConfig") -> None:
         log(f"warning: could not list UEFI boot entries: {exc}")
         return
 
-    for line in listing.splitlines():
-        if partuuid.lower() not in line.lower():
-            continue
-        match = re.match(r"Boot([0-9A-Fa-f]{4})", line)
-        if not match:
-            continue
-        bootnum = match.group(1)
+    entries = _efi_boot_entries(listing, partuuid)
+    if not entries:
+        log(f"warning: no UEFI boot entry points at {esp}; label not changed")
+        return
+
+    if not any(label == "Iceberg Linux" for _, label, _ in entries):
+        # Prefer a Fedora entry as the template; fall back to the first entry
+        # for this ESP if the label was already changed by something else.
+        source_num, _, loader = next(
+            ((n, l, p) for n, l, p in entries if l == "Fedora"), entries[0]
+        )
         try:
-            run(["efibootmgr", "-b", bootnum, "-L", "Iceberg Linux"])
+            run(
+                [
+                    "efibootmgr",
+                    "-c",
+                    "-d",
+                    cfg.disk,
+                    "-p",
+                    "1",
+                    "-L",
+                    "Iceberg Linux",
+                    "-l",
+                    loader,
+                ]
+            )
         except InstallError as exc:
-            log(f"warning: could not rename UEFI entry Boot{bootnum}: {exc}")
+            log(
+                f"warning: could not create an Iceberg Linux boot entry for "
+                f"Boot{source_num}: {exc}"
+            )
+            return
+
+        try:
+            after = run(["efibootmgr", "-v"], capture=True).stdout
+        except InstallError as exc:
+            after = ""
+            log(f"warning: could not re-read UEFI boot entries: {exc}")
+        if not any(
+            label == "Iceberg Linux"
+            for _, label, _ in _efi_boot_entries(after, partuuid)
+        ):
+            log(
+                "warning: the firmware did not keep the Iceberg Linux boot "
+                "entry; keeping the existing entry so the system stays bootable"
+            )
+            return
+
+    for bootnum, label, _ in entries:
+        if label != "Fedora":
+            continue
+        try:
+            run(["efibootmgr", "-b", bootnum, "-B"])
+        except InstallError as exc:
+            log(f"warning: could not remove UEFI entry Boot{bootnum}: {exc}")
         else:
-            log(f"UEFI boot entry Boot{bootnum} renamed to Iceberg Linux")
+            log(f"UEFI boot entry Boot{bootnum} replaced with Iceberg Linux")
 
 
 def main_cli(argv: Sequence[str] | None = None) -> int:

@@ -4,10 +4,14 @@
 
 - x86_64 machine with UEFI firmware (legacy BIOS is unsupported by default).
 - At least 20 GiB of free disk space on the target disk. The installer refuses
-  smaller targets.
+  smaller targets. The image is also staged temporarily on the target disk
+  while it is imported, so 40 GiB is recommended for the desktop editions.
 - At least 2 GiB of RAM to run the installed LXQt system; 4 GiB is recommended
-  for GNOME and KDE Plasma. The live installer also stages the downloaded image
-  in RAM, so 6–8 GiB of RAM is recommended while installing.
+  for GNOME and KDE Plasma. The live installer downloads the selected image
+  into its RAM-backed writable layer (80% of RAM) before partitioning, so the
+  live session needs enough memory for that image: 8 GiB for the console
+  image, 12 GiB for LXQt or GNOME and 16 GiB for KDE. The installer keeps the
+  large import scratch files on the target disk, not in RAM.
 - Wired or wireless network access. The installer pulls the selected image from
   `ghcr.io` during installation. Iceberg images are public: no GitHub account or
   token is required.
@@ -108,17 +112,16 @@ installed system gets:
 ```
 /etc/crypttab:
 iceberg-root UUID=<luks-uuid> none luks,discard
-
-/etc/dracut.conf.d/90-iceberg-crypt.conf:
-add_dracutmodules+=" crypt "
 ```
 
-The installer rebuilds the installed initramfs inside the deployment, adds
-`rd.luks.uuid=<luks-uuid>` and `rd.luks.name=<luks-uuid>=iceberg-root` to the
-kernel command line, and points the root mount specification at
-`/dev/mapper/iceberg-root`. On boot, dracut asks for the passphrase before
-mounting the root filesystem. Losing the passphrase means the data is
-unrecoverable.
+The installer adds `rd.luks.name=<luks-uuid>=iceberg-root` to the kernel
+command line and points the root mount specification at
+`/dev/mapper/iceberg-root`. The bootc image ships a generic initramfs that
+already contains `crypt`, `cryptsetup` and `dm-crypt`, so no initramfs rebuild
+is needed. On boot, `systemd-cryptsetup-generator` creates the unlock unit from
+`rd.luks.name`, asks for the passphrase before mounting the root filesystem,
+and the mapper device satisfies `root=/dev/mapper/iceberg-root`. Losing the
+passphrase means the data is unrecoverable.
 
 ## Non-interactive installation
 

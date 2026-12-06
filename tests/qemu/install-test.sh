@@ -17,6 +17,11 @@ source "$(dirname "$0")/lib.sh"
 require qemu-system-x86_64 qemu-img xorriso timeout
 prepare_work
 
+# Start from pristine firmware variables for every install run.  The NVRAM file
+# is reused between tests, and a stale Fedora entry from an earlier install
+# would otherwise make the boot-label assertion fail for the wrong reason.
+cp "$OVMF_VARS_SRC" "$OVMF_VARS"
+
 case "$DESKTOP" in
     gnome)   DEFAULT_IMAGE="ghcr.io/iceberg-linux/iceberg:45" ;;
     kde)     DEFAULT_IMAGE="ghcr.io/iceberg-linux/iceberg-kde:45" ;;
@@ -109,6 +114,7 @@ rm -f "$SCRATCH"
 qemu-img create -f qcow2 "$SCRATCH" 20G >/dev/null
 
 say "installing $DESKTOP from $IMAGE over UEFI (timeout ${TIMEOUT:-1800}s)"
+say "iso $ISO sha256 $(sha256sum "$ISO" | awk '{print $1}')"
 set +e
 run_qemu_serial_file "$INSTALL_LOG" "${TIMEOUT:-1800}" \
     -drive "file=$DISK,if=virtio,format=qcow2" \
