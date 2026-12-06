@@ -53,8 +53,8 @@ the package settings:
 
 Alternatively, delete the stale package and let the workflow recreate it. As a
 fallback, create a classic personal access token with `write:packages` and add
-it as the `GHCR_TOKEN` repository secret; the workflow uses it instead of
-`GITHUB_TOKEN`. `GHCR_USER` defaults to the workflow actor.
+it as the `GHCR_TOKEN` repository secret; the workflow falls back to it if the
+job token is refused. `GHCR_USER` defaults to the workflow actor.
 
 A 403 is not transient: retrying the same push without fixing the package
 access fails the same way.
