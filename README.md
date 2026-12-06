@@ -9,9 +9,9 @@ environments are never mixed in a single system.
 
 | Variant | Image | Desktop | Suggested hardware |
 | --- | --- | --- | --- |
-| GNOME | `ghcr.io/iceberg-linux/iceberg:45` | GNOME / GDM | 4 GB RAM, 20 GB disk |
-| KDE Plasma | `ghcr.io/iceberg-linux/iceberg-kde:45` | Plasma / SDDM | 4 GB RAM, 20 GB disk |
-| LXQt | `ghcr.io/iceberg-linux/iceberg-lxqt:45` | LXQt / SDDM | 2 GB RAM, 20 GB disk |
+| GNOME | `ghcr.io/iceberg-linux/iceberg:45` | GNOME / GDM | 4 GB RAM, 40 GB disk |
+| KDE Plasma | `ghcr.io/iceberg-linux/iceberg-kde:45` | Plasma / SDDM | 4 GB RAM, 40 GB disk |
+| LXQt | `ghcr.io/iceberg-linux/iceberg-lxqt:45` | LXQt / SDDM | 2 GB RAM, 40 GB disk |
 | Console | `ghcr.io/iceberg-linux/iceberg-console:45` | none | 1 GB RAM, 20 GB disk |
 
 All variants are Fedora-based (`ID=iceberg`, `ID_LIKE="fedora"`), use glibc and
@@ -79,7 +79,9 @@ scripts/build-live-iso.sh
 1. Write `output/iceberg-1.0.iso` to a USB stick (for example with
    `dd` or Fedora Media Writer) and boot it in UEFI mode. Secure Boot can stay
    enabled: the ISO boots the Microsoft-signed shim, Fedora-signed GRUB and a
-   Fedora-signed kernel, and the installed system uses the same chain.
+   Fedora-signed kernel, and the installed system uses the same chain. The live
+   session downloads the image into RAM before partitioning, so give it 8 GiB
+   for the console edition, 12 GiB for LXQt or GNOME and 16 GiB for KDE.
 2. The live image boots to a text console and starts the Iceberg TUI installer
    automatically. Select the disk, edition, filesystem, optional LUKS2
    encryption, user, hostname, timezone and keyboard layout.

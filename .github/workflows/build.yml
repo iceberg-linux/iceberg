@@ -119,6 +119,9 @@ jobs:
                 break
               fi
             done
-            skopeo inspect --no-creds \
-              "docker://$REGISTRY/${{ matrix.image }}:$VERSION" >/dev/null
+            if ! skopeo inspect --no-creds \
+                "docker://$REGISTRY/${{ matrix.image }}:$VERSION" >/dev/null 2>&1; then
+              echo "::error::${{ matrix.image }} is still private. An organization owner must open the package settings and choose Change visibility -> Public."
+              exit 1
+            fi
           fi
