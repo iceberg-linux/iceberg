@@ -80,10 +80,11 @@ def main() -> int:
 
     def poweroff() -> None:
         child.sendline("sudo -S -k systemctl poweroff")
-        index = child.expect([r"[Pp]assword.*:", pexpect.EOF], timeout=120)
+        # Stopping services and unmounting the root can take minutes.
+        index = child.expect([r"[Pp]assword.*:", pexpect.EOF], timeout=600)
         if index == 0:
             child.sendline(args.password)
-        child.expect(pexpect.EOF, timeout=120)
+        child.expect(pexpect.EOF, timeout=600)
 
     def build_id() -> str:
         child.sendline("grep ICEBERG_BUILD_ID /etc/iceberg-release")
