@@ -209,12 +209,19 @@ def summary_text(cfg: core.InstallConfig, size: int | None = None) -> str:
     disk = cfg.disk
     if size:
         disk = f"{disk}  ({human_size(size)})"
+    if cfg.staging_device:
+        staging = f"{cfg.staging_device} (WILL BE ERASED)"
+    elif cfg.staging_dir:
+        staging = f"{cfg.staging_dir} (temporary files only)"
+    else:
+        staging = "direct to target (partitioned before download)"
     lines = [
         "Review the installation settings.",
         "",
         f"  Disk        : {disk}",
         f"  Filesystem  : {fs}",
         f"  Encryption  : {encryption}",
+        f"  Temporary   : {staging}",
         f"  Edition     : {cfg.desktop}",
         f"  Image       : {cfg.image}",
         f"  Hostname    : {cfg.hostname}",
@@ -470,6 +477,72 @@ class Installer:
         self.cfg.disk = disk.path
         self.cfg.root = core.DEFAULT_TARGET
 
+    def choose_staging(self) -> None:
+        """Pick disk-backed temporary storage for the downloaded image.
+
+        This is optional: without it the installer streams the image directly
+        into the target after partitioning, which also keeps memory use
+        constant.  A second disk lets the installer download and verify the
+        image before the target is touched.
+        """
+        live = core.live_media_disks()
+        candidates = [
+            disk
+            for disk in list_disks()
+            if disk.path != self.cfg.disk
+            and not disk.in_use
+            and disk.size >= core.STAGING_MIN_BYTES
+            and core._parent_disk(disk.path) not in live
+        ]
+        items = []
+        for disk in candidates:
+            items.append(
+                (
+                    disk.path,
+                    f"{disk.path}  {human_size(disk.size)}  - ALL DATA ERASED",
+                )
+            )
+        items.append(
+            (
+                "direct",
+                "Download directly to the target - target is partitioned first",
+            )
+        )
+        choice = self.ui.menu(
+            "Temporary storage",
+            "Iceberg downloads the image to disk-backed temporary storage.\n"
+            "Using a second disk verifies the whole image before the target\n"
+            "disk is touched, and works on machines with 2 GB of RAM.\n\n"
+            "If you choose a disk here, everything on it will be erased.\n"
+            "The installation disk is never offered as temporary storage.\n\n"
+            "The direct option uses constant memory too, but partitions the\n"
+            "target before the download and cannot verify the image first.",
+            items,
+            height=20,
+        )
+        if choice == "direct":
+            if not self.ui.yesno(
+                "Direct download",
+                "Without a temporary disk the target cannot be verified before\n"
+                "it is partitioned.  If the download fails, the target will\n"
+                "already have been changed.\n\n"
+                "Continue with the direct download?",
+                height=10,
+            ):
+                raise Cancelled()
+            self.cfg.staging_device = ""
+            return
+        if not self.ui.yesno(
+            "Erase temporary disk",
+            f"Use {choice} for temporary image storage?\n\n"
+            "Every partition and every file on that disk will be erased.\n"
+            "It is only used during this installation.",
+            height=10,
+        ):
+            self.cfg.staging_device = ""
+            return
+        self.cfg.staging_device = choice
+
     def choose_edition(self) -> None:
         choice = self.ui.menu(
             "Edition",
@@ -578,6 +651,7 @@ class Installer:
         self.welcome()
         self.network()
         self.choose_disk()
+        self.choose_staging()
         self.choose_edition()
         self.choose_filesystem()
         self.choose_encryption()
@@ -659,8 +733,12 @@ def environment_check() -> list[str]:
         problems.append("dialog is not installed")
     if not os.path.isdir("/sys/firmware/efi"):
         problems.append("UEFI firmware was not detected")
-    if not shutil.which("podman"):
-        problems.append("podman is not installed")
+    if not shutil.which("skopeo"):
+        problems.append("skopeo is not installed")
+    if not shutil.which("bootc"):
+        problems.append("bootc is not installed")
+    if not shutil.which("parted"):
+        problems.append("parted is not installed")
     if not list_disks():
         problems.append("no installable disk was found")
     return problems

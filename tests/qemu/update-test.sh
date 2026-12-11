@@ -54,6 +54,7 @@ CONFIG="$WORK/update-autotest.json"
 cat > "$CONFIG" <<EOF
 {
   "disk": "/dev/vda",
+  "staging_device": "/dev/vdc",
   "registry": "${GUEST_REGISTRY}",
   "root": "/mnt/target",
   "desktop": "${DESKTOP}",
@@ -89,7 +90,7 @@ grep -q "ICEBERG-AUTOTEST: OK: installation finished" "$INSTALL_LOG" \
     || die "v1 installation failed"
 
 say "booting v1 and switching to v2"
-python3 "$(dirname "$0")/update-check.py" \
+"$PYTHON" "$(dirname "$0")/update-check.py" \
     --disk "$DISK" --vars "$OVMF_VARS" --code "$OVMF_CODE" \
     --user "$TEST_USER" --password "$TEST_PASSWORD" \
     --switch-to "$IMAGE_B" --registry "$GUEST_REGISTRY" --log "$WORK/update.log"

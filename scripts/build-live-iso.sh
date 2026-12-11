@@ -134,21 +134,22 @@ set timeout=10
 if ! search --no-floppy --file --set=root /images/pxeboot/vmlinuz; then
     search --no-floppy --label ${LABEL} --set=root
 fi
-# rd.overlay=tmpfs:size=80% puts the writable live layer on a tmpfs that can
-# use most of RAM.  Without an explicit size the layer lives in /run, which
-# systemd caps at 20% of RAM, and staging an image for the installer then fails
-# with "no space left on device" even on machines with plenty of memory.
+# rd.overlay=tmpfs:size=30% puts the writable live layer on a tmpfs.  The
+# installer no longer stages the whole image there (it streams to a disk-backed
+# staging area or directly into the target), so the live layer only needs room
+# for logs and small state.  Keeping it at 30% of RAM also bounds how much
+# memory the live session can consume on a 2 GB machine.
 #
 # dracut's dmsquash-live module also parses rd.overlay and, for the tmpfs:
 # form, asks for confirmation before creating a temporary overlay.  The answer
 # is always "yes" for a live medium, so disable that prompt; otherwise every
 # boot stops at a question on the console.
 menuentry "Iceberg Linux Live" {
-    linux /images/pxeboot/vmlinuz root=live:CDLABEL=${LABEL} rd.live.image rd.overlay=tmpfs:size=80% rd.live.overlay.nouserconfirmprompt=1 selinux=1 enforcing=0 quiet console=tty0 console=ttyS0,115200
+    linux /images/pxeboot/vmlinuz root=live:CDLABEL=${LABEL} rd.live.image rd.overlay=tmpfs:size=30% rd.live.overlay.nouserconfirmprompt=1 selinux=1 enforcing=0 quiet console=tty0 console=ttyS0,115200
     initrd /images/pxeboot/initrd.img
 }
 menuentry "Iceberg Linux Live (safe graphics)" {
-    linux /images/pxeboot/vmlinuz root=live:CDLABEL=${LABEL} rd.live.image rd.overlay=tmpfs:size=80% rd.live.overlay.nouserconfirmprompt=1 selinux=1 enforcing=0 nomodeset console=tty0 console=ttyS0,115200
+    linux /images/pxeboot/vmlinuz root=live:CDLABEL=${LABEL} rd.live.image rd.overlay=tmpfs:size=30% rd.live.overlay.nouserconfirmprompt=1 selinux=1 enforcing=0 nomodeset console=tty0 console=ttyS0,115200
     initrd /images/pxeboot/initrd.img
 }
 EOF

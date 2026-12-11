@@ -14,17 +14,19 @@ current mainstream distributions feel slow.
 
 The running system requirements above are separate from the live installer.
 The live ISO boots to a text console and runs the dialog installer; no graphical
-session is needed. The installer downloads the chosen image into live storage
-before installing, and the live root is RAM-backed, so the live session needs
-room for that image: 8 GiB of RAM for the console edition, 12 GiB for LXQt or
-GNOME and 16 GiB for KDE. The automated test harness keeps the container store
-on a scratch disk instead. The installed system itself runs comfortably in the
-minimum figures above.
+session is needed. The installer streams the selected image to disk-backed
+temporary storage or directly into the target and keeps its own memory use
+bounded, so the live session no longer needs RAM sized for the whole image.
+The installed system itself runs comfortably in the minimum figures above.
+Measured live-installer memory figures are in [testing.md](testing.md); do not
+treat them as a guarantee for untested editions or hardware.
 
 The installer requires 20 GiB of free space; 40 GiB is recommended for the
 desktop editions because the image is staged on the target while it is
-imported. An update needs room for a second deployment; `iceberg-update`
-refuses to start with less than 2 GiB free on `/sysroot`.
+imported. Temporary storage for the download needs at least 8 GiB, or about
+1.15 times the compressed image size plus 192 MiB if that is larger. An update
+needs room for a second deployment; `iceberg-update` refuses to start with less
+than 2 GiB free on `/sysroot`.
 
 ## Firmware and boot
 

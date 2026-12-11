@@ -80,15 +80,19 @@ scripts/build-live-iso.sh
 1. Write `output/iceberg-1.0.iso` to a USB stick (for example with
    `dd` or Fedora Media Writer) and boot it in UEFI mode. Secure Boot can stay
    enabled: the ISO boots the Microsoft-signed shim, Fedora-signed GRUB and a
-   Fedora-signed kernel, and the installed system uses the same chain. The live
-   session downloads the image into RAM before partitioning, so give it 8 GiB
-   for the console edition, 12 GiB for LXQt or GNOME and 16 GiB for KDE.
+   Fedora-signed kernel, and the installed system uses the same chain.
+   The installer no longer loads the whole image into RAM. It streams the
+   image to disk-backed temporary storage, verifies the manifest and every
+   layer, and only then partitions the target. If no second disk is available,
+   it can stream the image directly into the target after partitioning; that
+   mode still uses constant memory but cannot verify the image first.
 2. The live image boots to a text console and starts the Iceberg TUI installer
-   automatically. Select the disk, edition, filesystem, optional LUKS2
-   encryption, user, hostname, timezone and keyboard layout.
-3. The installer pulls the selected image, partitions the disk and runs
-   `bootc install to-filesystem` plus `bootc install finalize` in one privileged
-   container. Reboot when it finishes.
+   automatically. Select the target disk, optional temporary storage, edition,
+   filesystem, optional LUKS2 encryption, user, hostname, timezone and keyboard
+   layout.
+3. The installer downloads and verifies the selected image, partitions the
+   disk, and runs `bootc install to-filesystem` plus `bootc install finalize`
+   directly on the live host. Reboot when it finishes.
 
 UEFI is required by default. Legacy BIOS is available only by explicitly
 setting `"allow_bios": true` in an `iceberg-install` JSON configuration; it is

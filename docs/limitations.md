@@ -10,10 +10,13 @@ limitations are real and are not hidden behind marketing language.
 - **x86_64 only.** There are no ARM, RISC-V or 32-bit images.
 - **Online installation.** The installer pulls the selected image from a
   registry. There is no offline ISO with every desktop embedded.
-- **No Secure Boot signing.** The bootloader is unsigned; Secure Boot must be
-  disabled or keys enrolled manually.
-- **Single-disk installation.** The installer does not configure RAID, LUKS,
-  LVM or multi-disk Btrfs. Encryption is not offered yet.
+- **Secure Boot uses the Microsoft-trusted chain.** The ISO and installed system
+  boot through the signed shim, GRUB and a Fedora-signed kernel, so Secure Boot
+  can stay enabled. Firmware that does not trust the Microsoft third-party CA
+  needs manual key enrollment, which the installer does not automate.
+- **Single-disk installation.** The installer supports one target disk with
+  optional LUKS2 encryption on the root partition. It does not configure RAID,
+  LVM or multi-disk Btrfs.
 - **No automatic dual-boot configuration.** It will not detect or preserve
   another operating system's bootloader.
 
@@ -51,17 +54,17 @@ limitations are real and are not hidden behind marketing language.
 - The live session is not persistent.
 - The live image is console-first: it runs the dialog installer on tty1 and does
   not start a graphical desktop, regardless of the edition being installed.
-- The installer pulls the selected image into live storage before installing.
-  The live root is RAM-backed, so the live session needs enough memory to stage
-  the image: 8 GiB for the console edition, 12 GiB for LXQt or GNOME and 16 GiB
-  for KDE. The installed system itself is much lighter; the console and LXQt
-  variants run in far less. The automated harness keeps the container store on
-  a scratch disk, so its 4 GiB guests do not reflect the real requirement.
-- If the live session runs out of space during the pull, the installer reports
-  it explicitly. Booting with more RAM or using the automated harness's scratch
-  disk avoids it; the target disk is not written until the image is staged.
-  Import scratch files are kept on the target, so a later "no space left"
-  message means the target disk is too small.
+- The installer downloads the selected image from the registry. The image is
+  not loaded into RAM: it is streamed to a disk-backed staging area or directly
+  into the target. Staged mode verifies the manifest and every layer before the
+  target is partitioned. Direct mode (no second disk) partitions the target
+  before the download and cannot verify the image first; the TUI warns before
+  using it.
+- If temporary storage is too small, the installer refuses to start and the
+  target is not modified. If the target fills during the import, the installer
+  reports it explicitly; the target needs room for the deployment and the
+  import scratch files. A later "no space left" message means the target disk
+  is too small.
 - The installer's automated test mode reads a small `ICBAUTOTEST` volume; it
   is shipped in the live image and is intended only for automated testing.
 
@@ -74,8 +77,8 @@ limitations are real and are not hidden behind marketing language.
 
 ## Not yet implemented
 
-- LUKS full-disk encryption.
-- Secure Boot key enrollment.
+- Secure Boot key enrollment for firmware that does not trust the Microsoft
+  third-party CA.
 - Offline/local installation media containing the target images.
 - Snapper or similar `/var` snapshot integration.
 - A graphical first-boot setup wizard.

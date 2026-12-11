@@ -53,10 +53,11 @@ PY
 }
 
 disk="$(read_config disk)"
+staging="$(read_config staging_device)"
 desktop="$(read_config desktop)"
 image="$(read_config image)"
 registry="$(read_config registry)"
-say "disk=$disk desktop=$desktop image=$image"
+say "disk=$disk staging=${staging:-direct} desktop=$desktop image=$image"
 
 if [ ! -b "$disk" ]; then
     fail "target disk $disk is not a block device"
@@ -80,43 +81,37 @@ for _ in $(seq 1 60); do
     sleep 1
 done
 
-# Optional scratch disk for container storage.  The live root is RAM-backed, so
-# pulling a multi-gigabyte image into /var/lib/containers would consume a lot of
-# memory.  The test harness attaches a third virtio disk (/dev/vdc); use it for
-# podman storage when present.  Without it the installer still works, but the
-# live session needs enough RAM for the downloaded image.
-scratch=/dev/vdc
-if [ -b "$scratch" ]; then
-    say "using $scratch for container storage"
-    mkfs.ext4 -F -L ICEBERG-PODMAN "$scratch" >/dev/null \
-        || fail "cannot format $scratch for container storage"
-    install -d -m 0700 /var/lib/containers
-    mount "$scratch" /var/lib/containers \
-        || fail "cannot mount $scratch on /var/lib/containers"
-    # The live root is a small RAM-backed overlay.  Keep podman's image
-    # store, runtime state and scratch files on the disk, otherwise the
-    # multi-gigabyte image fills the live tmpfs and the pull fails with
-    # ENOSPC even though the disk has plenty of room.
-    install -d -m 0755 /etc/containers
-    cat > /etc/containers/storage.conf <<EOF
-[storage]
-driver = "overlay"
-graphroot = "/var/lib/containers/storage"
-runroot = "/var/lib/containers/runroot"
-EOF
-    install -d -m 0700 /var/lib/containers/tmp
-    export TMPDIR=/var/lib/containers/tmp
-    graphroot="$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null || true)"
-    if [ "$graphroot" != "/var/lib/containers/storage" ]; then
-        fail "podman is not using the scratch disk (graphroot=${graphroot:-unknown})"
-    fi
-    df -h /var/lib/containers /run >&2 || true
+# Optional scratch disk for disk-backed image staging.  The installer never
+# pulls the whole image into the RAM-backed live overlay: when this disk is
+# present it downloads and verifies the image here before partitioning, and
+# when it is absent it streams the image directly into the target.  The test
+# harness attaches the scratch disk as /dev/vdc and names it in the JSON.
+if [ -n "$staging" ] && [ ! -b "$staging" ]; then
+    fail "staging device $staging is not a block device"
 fi
 
 say "installing to $disk (the installer creates the partition table)"
+# Sample live memory for the duration of the install.  AnonPages excludes page
+# cache, so it shows what the installer actually needs; MemAvailable shows the
+# headroom that remained.  The installer also reports its own peak RSS.
+rm -f /run/iceberg-mem.log
+(
+    while :; do
+        awk '/^MemAvailable:/{print "MemAvailable", $2}
+             /^AnonPages:/{print "AnonPages", $2}' /proc/meminfo \
+            >> /run/iceberg-mem.log 2>/dev/null || break
+        sleep 2
+    done
+) &
+memwatch=$!
 if ! iceberg-install --config "$config"; then
     fail "installer returned a non-zero exit code"
 fi
+kill "$memwatch" 2>/dev/null || true
+wait "$memwatch" 2>/dev/null || true
+peak_anon=$(awk '$1=="AnonPages" && $2>m {m=$2} END {print int(m/1024)}' /run/iceberg-mem.log)
+min_avail=$(awk '$1=="MemAvailable" {if (m=="" || $2<m) m=$2} END {print int(m/1024)}' /run/iceberg-mem.log)
+say "MEMORY: peak AnonPages ${peak_anon} MiB; minimum MemAvailable ${min_avail} MiB"
 
 sync
 say "OK: installation finished"

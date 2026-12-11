@@ -28,10 +28,14 @@ recovered from the boot menu without external media.
 ## The live ISO does not boot
 
 - Try the "basic graphics" entry, which adds `nomodeset`.
-- On machines with very little RAM, use the console variant and the LXQt live
-  session.
+- The live session is the same console-first environment for every edition, and
+  it streams the image to disk instead of holding it in RAM. If it still runs
+  out of memory, check the target and temporary-storage space rather than the
+  desktop edition.
 - Verify the USB write with `sha256sum` against the published checksum.
-- Disable Secure Boot if the firmware rejects the unsigned bootloader.
+- The ISO uses the Microsoft-signed shim and a Fedora-signed GRUB and kernel. If
+  the firmware does not trust the Microsoft third-party CA, enroll the keys
+  manually or disable Secure Boot until enrollment.
 
 ## A filesystem check is required
 

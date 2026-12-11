@@ -89,21 +89,32 @@ skopeo inspect --no-creds docker://ghcr.io/iceberg-linux/iceberg:45
 
 The installer:
 
-1. Validates firmware, the selected disk, free space and that the target is empty.
-2. Pulls the image before touching the disk (with an anonymous-access preflight
-   for ghcr.io).
-3. Partitions the disk (GPT ESP + /boot + root), optionally creates and opens a
+1. Validates firmware, the selected disk, optional staging storage, free space
+   and that the target is empty. The image is never pulled into podman's
+   RAM-backed live store.
+2. Reads the manifest digest and compressed layer sizes, with an
+   anonymous-access preflight for ghcr.io, and rejects an image that cannot fit
+   in the available staging space.
+3. In staged mode, downloads the image with `skopeo copy ... dir:` to a
+   disk-backed staging area and re-hashes the manifest and every blob before
+   the target is touched. Without staging storage it records direct mode and
+   warns that verification cannot happen first.
+4. Partitions the disk (GPT ESP + /boot + root), optionally creates and opens a
    LUKS2 container, formats the filesystems and mounts them.
-4. Prepares the Btrfs subvolumes and fstab.
-5. Runs `bootc install to-filesystem` and `bootc install finalize` inside one
-   privileged podman container, sharing a mount namespace.
-6. Writes hostname, timezone, locale, keyboard, user and password into the new
-   deployment through `bootc install mount`; with LUKS it also writes crypttab
-   and adds `rd.luks.name` to the kernel command line. The image's generic
-   initramfs already contains `crypt`, so no initramfs rebuild is needed.
+5. Prepares the Btrfs subvolumes and fstab, then binds a directory on the
+   target (or the staging disk) over `/var/tmp` while bootc imports the image,
+   because containers/image stages large blobs there.
+6. Runs `bootc install to-filesystem --source-imgref` directly on the live
+   host, pointing at the staged `dir:` copy or at the registry in direct mode.
+7. Mounts the new deployment through `bootc install mount`, writes hostname,
+   timezone, locale, keyboard, user and password, writes crypttab and adds
+   `rd.luks.name` when LUKS is enabled, then calls `bootc install finalize`.
+   The image's generic initramfs already contains `crypt`, so no initramfs
+   rebuild is needed.
 
-Keep this flow. Splitting the bootc calls across namespaces can leave a target
-half-configured.
+Keep the `bootc install mount` and `bootc install finalize` steps together. If
+the install is interrupted after `to-filesystem`, reformat the target before
+retrying.
 
 ## Static validation
 

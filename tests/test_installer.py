@@ -4,12 +4,14 @@
 Run with: python3 -m unittest discover -s tests -v
 """
 
+import hashlib
 import os
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections import namedtuple
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "installer"))
@@ -189,7 +191,9 @@ class ScriptTests(unittest.TestCase):
             timezone="Europe/Berlin",
             locale="en_US.UTF-8",
         )
-        script = ii._finalize_script(cfg, ["# fstab"], "/dev/vda3", True)
+        script = ii._finalize_script(
+            cfg, ["# fstab"], "/dev/vda3", True, "/run/iceberg"
+        )
         self.assertIn("bootc install mount", script)
         self.assertIn("bootc install finalize", script)
         self.assertIn("MNT=/var/mnt/iceberg-installed", script)
@@ -219,7 +223,12 @@ class ScriptTests(unittest.TestCase):
             luks_passphrase="encryption-passphrase",
         )
         script = ii._finalize_script(
-            cfg, ["# fstab"], "/dev/mapper/iceberg-root", True, "luks-uuid"
+            cfg,
+            ["# fstab"],
+            "/dev/mapper/iceberg-root",
+            True,
+            "/run/iceberg",
+            "luks-uuid",
         )
         self.assertIn('UUID=%s none luks,discard', script)
         self.assertIn('LUKS_NAME=iceberg-root', script)
@@ -276,46 +285,335 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("rootflags=subvol=@root", text)
 
 
-class PullImageTests(unittest.TestCase):
+class ImageInspectTests(unittest.TestCase):
+    def _inspect(self, output: str, image: str = "ghcr.io/iceberg-linux/iceberg:45"):
+        with mock.patch.object(
+            ii,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, stdout=output, stderr=""),
+        ) as fake:
+            return ii.inspect_image(image), fake
+
+    def test_parses_digest_and_layer_sizes(self):
+        info, fake = self._inspect("sha256:" + "a" * 64 + "|100 250 50 ")
+        self.assertEqual(info.digest, "sha256:" + "a" * 64)
+        self.assertEqual(info.compressed_bytes, 400)
+        self.assertEqual(info.source, "docker://ghcr.io/iceberg-linux/iceberg:45")
+        self.assertIn("--no-creds", fake.call_args.args[0])
+        self.assertGreaterEqual(info.staging_bytes, 400)
+
+    def test_non_ghcr_skips_no_creds(self):
+        info, fake = self._inspect(
+            "sha256:" + "b" * 64 + "|10 ",
+            "10.0.2.2:5000/iceberg:45",
+        )
+        self.assertEqual(info.source, "docker://10.0.2.2:5000/iceberg:45")
+        self.assertNotIn("--no-creds", fake.call_args.args[0])
+
     def test_ghcr_403_explains_anonymous_access(self):
         error = ii.InstallError(
-            "Command failed: skopeo inspect ...\n"
             "Requesting bearer token: received unexpected HTTP status: 403 Forbidden"
         )
         with mock.patch.object(ii, "run", side_effect=error):
             with self.assertRaises(ii.InstallError) as caught:
-                ii.pull_image("ghcr.io/iceberg-linux/iceberg:45")
+                ii.inspect_image("ghcr.io/iceberg-linux/iceberg:45")
         message = str(caught.exception)
         self.assertIn("anonymous access", message)
         self.assertIn("do not require GitHub credentials", message)
         self.assertIn("skopeo inspect --no-creds", message)
 
-    def test_enospc_during_pull_explains_ram_backed_live_root(self):
-        error = ii.InstallError(
-            "Command failed: podman pull 10.0.2.2:5000/iceberg-console:45\n"
-            "write /run/containers/storage/overlay-layers/.tmp-mountpoints.json: "
-            "no space left on device"
-        )
+    def test_manifest_unknown_is_explained(self):
+        error = ii.InstallError("manifest unknown")
         with mock.patch.object(ii, "run", side_effect=error):
             with self.assertRaises(ii.InstallError) as caught:
-                ii.pull_image("10.0.2.2:5000/iceberg-console:45")
-        message = str(caught.exception)
-        self.assertIn("ran out of space", message)
-        self.assertIn("RAM-backed", message)
-        self.assertIn("16 GiB (KDE)", message)
-        self.assertIn("has not modified the target disk", message)
+                ii.inspect_image("ghcr.io/iceberg-linux/iceberg:99")
+        self.assertIn("does not exist", str(caught.exception))
 
-    def test_non_ghcr_skips_preflight(self):
+    def test_missing_digest_is_rejected(self):
+        with mock.patch.object(
+            ii,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, stdout="|1 ", stderr=""),
+        ):
+            with self.assertRaises(ii.InstallError) as caught:
+                ii.inspect_image("10.0.2.2:5000/iceberg:45")
+        self.assertIn("unverifiable", str(caught.exception))
+
+    def test_signature_is_verified_before_download(self):
         calls: list[list[str]] = []
 
         def fake_run(cmd, **kwargs):
             calls.append([str(part) for part in cmd])
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="sha256:" + "c" * 64 + "|1 ", stderr=""
+            )
+
+        with mock.patch.object(ii, "run", side_effect=fake_run), \
+             mock.patch.object(ii.shutil, "which", return_value="/usr/bin/cosign"):
+            ii.inspect_image("ghcr.io/iceberg-linux/iceberg:45", "/keys/cosign.pub")
+        self.assertEqual(calls[0][0], "skopeo")
+        self.assertEqual(calls[1][:3], ["cosign", "verify", "--key"])
+        self.assertIn("ghcr.io/iceberg-linux/iceberg:45", calls[1])
+
+
+class StageImageTests(unittest.TestCase):
+    def test_digest_mismatch_is_rejected_and_cleaned(self):
+        info = ii.ImageInfo(
+            image="example.invalid/iceberg:45",
+            source="docker://example.invalid/iceberg:45",
+            digest="sha256:" + "a" * 64,
+            compressed_bytes=10,
+        )
+        with tempfile.TemporaryDirectory() as path:
+            staging = ii.StagingArea(path=path)
+
+            def fake_run(cmd, **kwargs):
+                digestfile = cmd[cmd.index("--digestfile") + 1]
+                with open(digestfile, "w", encoding="utf-8") as handle:
+                    handle.write("sha256:" + "b" * 64 + "\n")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(ii, "run", side_effect=fake_run):
+                with self.assertRaises(ii.InstallError) as caught:
+                    ii.stage_image(info, staging)
+            self.assertIn("does not match", str(caught.exception))
+            self.assertEqual(os.listdir(path), [])
+            self.assertEqual(staging.image_dir, "")
+
+    def test_uses_dir_transport_and_digestfile(self):
+        info = ii.ImageInfo(
+            image="example.invalid/iceberg:45",
+            source="docker://example.invalid/iceberg:45",
+            digest="sha256:" + "a" * 64,
+            compressed_bytes=10,
+        )
+        with tempfile.TemporaryDirectory() as path:
+            staging = ii.StagingArea(path=path)
+            commands: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                commands.append([str(part) for part in cmd])
+                digestfile = cmd[cmd.index("--digestfile") + 1]
+                with open(digestfile, "w", encoding="utf-8") as handle:
+                    handle.write(info.digest + "\n")
+                image_dir = cmd[-1].split(":", 1)[1]
+                with open(os.path.join(image_dir, "manifest.json"), "w", encoding="utf-8") as handle:
+                    handle.write("{}")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(ii, "run", side_effect=fake_run):
+                with self.assertRaises(ii.InstallError):
+                    # manifest {} does not match the expected digest
+                    ii.stage_image(info, staging)
+            self.assertIn("--digestfile", commands[0])
+            self.assertTrue(commands[0][-1].startswith("dir:"))
+
+    def test_interrupted_download_leaves_no_partial_image(self):
+        info = ii.ImageInfo(
+            image="example.invalid/iceberg:45",
+            source="docker://example.invalid/iceberg:45",
+            digest="sha256:" + "a" * 64,
+            compressed_bytes=10,
+        )
+        with tempfile.TemporaryDirectory() as path:
+            staging = ii.StagingArea(path=path)
+
+            def fake_run(cmd, **kwargs):
+                image_dir = cmd[-1].split(":", 1)[1]
+                with open(os.path.join(image_dir, "partial-blob"), "wb") as handle:
+                    handle.write(b"partial")
+                raise ii.InstallError("connection reset")
+
+            with mock.patch.object(ii, "run", side_effect=fake_run):
+                with self.assertRaises(ii.InstallError):
+                    ii.stage_image(info, staging)
+            self.assertEqual(os.listdir(path), [])
+            self.assertEqual(staging.image_dir, "")
+
+    def test_blob_checksum_is_verified(self):
+        payload = b"layer data"
+        blob = hashlib.sha256(payload).hexdigest()
+        manifest = b"{}"
+        expected = "sha256:" + hashlib.sha256(manifest).hexdigest()
+        with tempfile.TemporaryDirectory() as path:
+            with open(os.path.join(path, "manifest.json"), "wb") as handle:
+                handle.write(manifest)
+            with open(os.path.join(path, blob), "wb") as handle:
+                handle.write(payload)
+            ii.verify_staged_image(path, expected)
+            with open(os.path.join(path, blob), "wb") as handle:
+                handle.write(b"corrupted")
+            with self.assertRaises(ii.InstallError) as caught:
+                ii.verify_staged_image(path, expected)
+        self.assertIn("failed its checksum", str(caught.exception))
+
+    def test_manifest_checksum_is_verified(self):
+        with tempfile.TemporaryDirectory() as path:
+            with open(os.path.join(path, "manifest.json"), "wb") as handle:
+                handle.write(b"{}")
+            with self.assertRaises(ii.InstallError) as caught:
+                ii.verify_staged_image(path, "sha256:" + "0" * 64)
+        self.assertIn("manifest failed", str(caught.exception))
+
+    def test_image_without_layers_is_rejected(self):
+        manifest = b"{}"
+        expected = "sha256:" + hashlib.sha256(manifest).hexdigest()
+        with tempfile.TemporaryDirectory() as path:
+            with open(os.path.join(path, "manifest.json"), "wb") as handle:
+                handle.write(manifest)
+            with self.assertRaises(ii.InstallError) as caught:
+                ii.verify_staged_image(path, expected)
+        self.assertIn("no layers", str(caught.exception))
+
+
+class StagingDeviceTests(unittest.TestCase):
+    def _fake_run(self, kind="disk", size=20 * 1024**3):
+        def fake_run(cmd, **kwargs):
+            cmd = [str(part) for part in cmd]
+            if cmd[:2] == ["lsblk", "-dno"] and "TYPE" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=kind + "\n", stderr="")
+            if cmd[:2] == ["blockdev", "--getsize64"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{size}\n", stderr="")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-        with mock.patch.object(ii, "run", side_effect=fake_run):
-            ii.pull_image("10.0.2.2:5000/iceberg:45")
-        self.assertEqual(calls[0][:2], ["podman", "pull"])
-        self.assertFalse(any(call[0] == "skopeo" for call in calls))
+        return fake_run
+
+    def test_accepts_a_dedicated_blank_disk(self):
+        with mock.patch.object(ii, "run", side_effect=self._fake_run()), \
+             mock.patch.object(ii, "live_media_disks", return_value=set()), \
+             mock.patch.object(ii, "disk_in_use", return_value=False), \
+             mock.patch.object(ii, "_parent_disk", side_effect=lambda p: p), \
+             mock.patch.object(ii.os.path, "exists", return_value=True), \
+             mock.patch.object(ii.os, "stat") as fake_stat:
+            fake_stat.return_value.st_mode = stat.S_IFBLK | 0o600
+            self.assertTrue(
+                ii.validate_staging_device("/dev/vdb", "/dev/vda", 1024)
+            )
+
+    def test_rejects_the_target_disk(self):
+        with mock.patch.object(ii, "run", side_effect=self._fake_run()), \
+             mock.patch.object(ii, "live_media_disks", return_value=set()), \
+             mock.patch.object(ii, "disk_in_use", return_value=False), \
+             mock.patch.object(ii, "_parent_disk", side_effect=lambda p: p), \
+             mock.patch.object(ii.os.path, "exists", return_value=True), \
+             mock.patch.object(ii.os, "stat") as fake_stat:
+            fake_stat.return_value.st_mode = stat.S_IFBLK | 0o600
+            with self.assertRaises(ii.InstallError) as caught:
+                ii.validate_staging_device("/dev/vda", "/dev/vda", 1024)
+        self.assertIn("same disk", str(caught.exception))
+
+    def test_rejects_the_live_media(self):
+        with mock.patch.object(ii, "run", side_effect=self._fake_run()), \
+             mock.patch.object(ii, "live_media_disks", return_value={"/dev/vdb"}), \
+             mock.patch.object(ii, "disk_in_use", return_value=False), \
+             mock.patch.object(ii, "_parent_disk", side_effect=lambda p: p), \
+             mock.patch.object(ii.os.path, "exists", return_value=True), \
+             mock.patch.object(ii.os, "stat") as fake_stat:
+            fake_stat.return_value.st_mode = stat.S_IFBLK | 0o600
+            with self.assertRaises(ii.InstallError) as caught:
+                ii.validate_staging_device("/dev/vdb", "/dev/vda", 1024)
+        self.assertIn("live installation medium", str(caught.exception))
+
+    def test_rejects_a_partition(self):
+        with mock.patch.object(ii, "run", side_effect=self._fake_run(kind="part")), \
+             mock.patch.object(ii, "live_media_disks", return_value=set()), \
+             mock.patch.object(ii, "disk_in_use", return_value=False), \
+             mock.patch.object(ii, "_parent_disk", side_effect=lambda p: p), \
+             mock.patch.object(ii.os.path, "exists", return_value=True), \
+             mock.patch.object(ii.os, "stat") as fake_stat:
+            fake_stat.return_value.st_mode = stat.S_IFBLK | 0o600
+            with self.assertRaises(ii.InstallError) as caught:
+                ii.validate_staging_device("/dev/vdb1", "/dev/vda", 1024)
+        self.assertIn("partition", str(caught.exception))
+
+    def test_rejects_a_disk_that_is_too_small(self):
+        with mock.patch.object(ii, "run", side_effect=self._fake_run(size=1024)), \
+             mock.patch.object(ii, "live_media_disks", return_value=set()), \
+             mock.patch.object(ii, "disk_in_use", return_value=False), \
+             mock.patch.object(ii, "_parent_disk", side_effect=lambda p: p), \
+             mock.patch.object(ii.os.path, "exists", return_value=True), \
+             mock.patch.object(ii.os, "stat") as fake_stat:
+            fake_stat.return_value.st_mode = stat.S_IFBLK | 0o600
+            with self.assertRaises(ii.InstallError) as caught:
+                ii.validate_staging_device("/dev/vdb", "/dev/vda", 4096)
+        self.assertIn("too small", str(caught.exception))
+
+
+class StagingSelectionTests(unittest.TestCase):
+    def _info(self, size=1024):
+        return ii.ImageInfo(
+            image="example.invalid/iceberg:45",
+            source="docker://example.invalid/iceberg:45",
+            digest="sha256:" + "a" * 64,
+            compressed_bytes=size,
+        )
+
+    def test_no_staging_means_direct_mode(self):
+        cfg = ii.InstallConfig(root="/mnt/target", image="x", username="u", password="p")
+        with mock.patch.object(ii, "cleanup_stale_image_staging"):
+            self.assertIsNone(ii.prepare_image_staging(cfg, self._info()))
+
+    def test_insufficient_staging_directory_is_rejected(self):
+        cfg = ii.InstallConfig(
+            root="/mnt/target",
+            image="x",
+            username="u",
+            password="p",
+            staging_dir="/staging",
+        )
+        with mock.patch.object(ii.os.path, "isdir", return_value=True), \
+             mock.patch.object(ii, "_findmnt_source", return_value=""), \
+             mock.patch.object(ii.shutil, "disk_usage") as usage:
+            usage.return_value = namedtuple("Usage", "total used free")(0, 0, 1024)
+            with self.assertRaises(ii.InstallError) as caught:
+                ii.prepare_image_staging(cfg, self._info(10 * 1024**3))
+        self.assertIn("Not enough temporary storage", str(caught.exception))
+
+    def test_staging_directory_on_the_target_disk_is_rejected(self):
+        cfg = ii.InstallConfig(
+            root="/mnt/target",
+            disk="/dev/vda",
+            image="x",
+            username="u",
+            password="p",
+            staging_dir="/staging",
+        )
+        with mock.patch.object(ii.os.path, "isdir", return_value=True), \
+             mock.patch.object(ii, "_findmnt_source", return_value="/dev/vda1"), \
+             mock.patch.object(ii, "_parent_disk", return_value="/dev/vda"), \
+             mock.patch.object(ii, "live_media_disks", return_value=set()):
+            with self.assertRaises(ii.InstallError) as caught:
+                ii.prepare_image_staging(cfg, self._info(1024))
+        self.assertIn("installation target disk", str(caught.exception))
+
+    def test_device_is_formatted_before_mount(self):
+        cfg = ii.InstallConfig(
+            root="/mnt/target",
+            image="x",
+            username="u",
+            password="p",
+            staging_device="/dev/vdb",
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append([str(part) for part in cmd])
+            if str(cmd[0]).startswith("mkfs"):
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(ii, "validate_staging_device", return_value="/dev/vdb"), \
+             mock.patch.object(ii, "run", side_effect=fake_run), \
+             mock.patch.object(ii.shutil, "disk_usage") as usage, \
+             mock.patch.object(ii.os, "makedirs"):
+            usage.return_value = namedtuple("Usage", "total used free")(0, 0, 30 * 1024**3)
+            area = ii.prepare_image_staging(cfg, self._info(10))
+        flat = [" ".join(call) for call in calls]
+        self.assertTrue(any(call.startswith("wipefs -a /dev/vdb") for call in flat))
+        self.assertTrue(any(call.startswith("mkfs.ext4") for call in flat))
+        self.assertTrue(any(call == f"mount /dev/vdb {ii.IMAGE_STAGING_MOUNT}" for call in flat))
+        self.assertEqual(area.device, "/dev/vdb")
+        self.assertTrue(area.mounted)
 
 
 class PasswordPolicyTests(unittest.TestCase):
@@ -553,21 +851,32 @@ class PartitionTests(unittest.TestCase):
         self.assertTrue(any("mkfs.fat -F32 -n ICEBERG-ESP /dev/vda1" in call for call in flat))
 
 
-class PodmanInstallArgsTests(unittest.TestCase):
-    def test_container_var_tmp_is_not_bound(self):
-        # bootc mirrors the *live* /var/tmp into its own mount namespace, so a
-        # container-local bind of /var/tmp would be discarded.  The installer
-        # binds the target disk over the live /var/tmp instead; see
-        # InstallStagingTests.
+class BootcSourceTests(unittest.TestCase):
+    def _args(self, source):
         cfg = ii.InstallConfig(
             root="/mnt/target",
             image="example.invalid/iceberg:45",
             username="test",
             password="secret123",
         )
-        with tempfile.TemporaryDirectory() as state:
-            args = ii._podman_install_args(cfg, state)
-            self.assertFalse(any(str(part).endswith(":/var/tmp") for part in args))
+        root = ii.Mount("/", "/dev/vda3", "root-uuid", "btrfs", "rw")
+        return ii._bootc_install_args(
+            cfg, root, None, True, source_imgref=source
+        )
+
+    def test_staged_source_is_a_local_directory(self):
+        args = self._args("dir:/run/iceberg/image-staging/image-abc")
+        text = " ".join(args)
+        self.assertIn("--source-imgref dir:/run/iceberg/image-staging/image-abc", text)
+        # bootc must still record the registry reference for future updates.
+        self.assertIn("--target-imgref example.invalid/iceberg:45", text)
+        self.assertNotIn("--source-imgref docker://", text)
+
+    def test_direct_source_is_the_registry(self):
+        args = self._args("docker://example.invalid/iceberg:45")
+        self.assertIn(
+            "--source-imgref docker://example.invalid/iceberg:45", " ".join(args)
+        )
 
 
 class InstallStagingTests(unittest.TestCase):
@@ -649,6 +958,174 @@ class LuksPassphraseTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
             finally:
                 os.unlink(path)
+
+
+class InstallFlowTests(unittest.TestCase):
+    def _cfg(self, **kwargs):
+        return ii.InstallConfig(
+            root="/mnt/target",
+            disk="/dev/vda",
+            image="example.invalid/iceberg:45",
+            username="test",
+            password="secret123",
+            **kwargs,
+        )
+
+    def _patches(self, info, area, stage_side_effect, partition):
+        return [
+            mock.patch.object(ii, "_check_platform"),
+            mock.patch.object(ii, "_validate_account_password"),
+            mock.patch.object(ii, "_hash_account_password", return_value=""),
+            mock.patch.object(ii, "validate_install_disk"),
+            mock.patch.object(ii, "cleanup_stale_image_staging"),
+            mock.patch.object(ii, "_acquire_install_lock", return_value=mock.Mock()),
+            mock.patch.object(ii, "inspect_image", return_value=info),
+            mock.patch.object(ii, "prepare_image_staging", return_value=area),
+            mock.patch.object(ii, "_bind_var_tmp", return_value="/staging/.tmp"),
+            mock.patch.object(ii, "_unbind_var_tmp"),
+            mock.patch.object(ii, "stage_image", side_effect=stage_side_effect),
+            mock.patch.object(ii, "partition_disk", side_effect=partition),
+        ]
+
+    def test_staged_image_is_downloaded_before_partitioning(self):
+        info = ii.ImageInfo(
+            "example.invalid/iceberg:45",
+            "docker://example.invalid/iceberg:45",
+            "sha256:" + "a" * 64,
+            1,
+        )
+        area = ii.StagingArea(path="/staging")
+        area.cleanup = mock.Mock()  # type: ignore[method-assign]
+        calls: list[str] = []
+
+        def stage(_info, _area):
+            calls.append("download+verify")
+
+        def partition(_cfg):
+            calls.append("partition")
+            raise RuntimeError("stop after ordering assertion")
+
+        patches = self._patches(info, area, stage, partition)
+        for patcher in patches:
+            patcher.start()
+        try:
+            with self.assertRaises(RuntimeError):
+                ii.install(self._cfg(staging_device="/dev/vdb"))
+        finally:
+            for patcher in reversed(patches):
+                patcher.stop()
+        self.assertEqual(calls, ["download+verify", "partition"])
+        area.cleanup.assert_called_once()
+
+    def test_failed_download_never_partitions_the_target(self):
+        info = ii.ImageInfo(
+            "example.invalid/iceberg:45",
+            "docker://example.invalid/iceberg:45",
+            "sha256:" + "a" * 64,
+            1,
+        )
+        area = ii.StagingArea(path="/staging")
+        area.cleanup = mock.Mock()  # type: ignore[method-assign]
+
+        def stage(_info, _area):
+            raise ii.InstallError("download failed")
+
+        partition = mock.Mock()
+        patches = self._patches(info, area, stage, partition)
+        for patcher in patches:
+            patcher.start()
+        try:
+            with self.assertRaises(ii.InstallError):
+                ii.install(self._cfg(staging_device="/dev/vdb"))
+        finally:
+            for patcher in reversed(patches):
+                patcher.stop()
+        partition.assert_not_called()
+        area.cleanup.assert_called_once()
+
+    def test_direct_mode_skips_staging(self):
+        info = ii.ImageInfo(
+            "example.invalid/iceberg:45",
+            "docker://example.invalid/iceberg:45",
+            "sha256:" + "a" * 64,
+            1,
+        )
+        stage = mock.Mock()
+        partition = mock.Mock(side_effect=RuntimeError("stop"))
+        patches = self._patches(info, None, stage, partition)
+        for patcher in patches:
+            patcher.start()
+        try:
+            with self.assertRaises(RuntimeError):
+                ii.install(self._cfg())
+        finally:
+            for patcher in reversed(patches):
+                patcher.stop()
+        stage.assert_not_called()
+        partition.assert_called_once()
+
+
+class SafetyCheckTests(unittest.TestCase):
+    def _block_device(self):
+        patcher = mock.patch.object(ii.os.path, "exists", return_value=True)
+        stat_patcher = mock.patch.object(ii.os, "stat")
+        fake_stat = stat_patcher.start()
+        fake_stat.return_value.st_mode = stat.S_IFBLK | 0o600
+        patcher.start()
+        self.addCleanup(stat_patcher.stop)
+        self.addCleanup(patcher.stop)
+
+    def test_rejects_the_live_medium_as_the_target(self):
+        self._block_device()
+        with mock.patch.object(ii, "_mounted_sources", return_value=set()), \
+             mock.patch.object(ii, "live_media_disks", return_value={"/dev/sda"}), \
+             mock.patch.object(ii, "disk_in_use", return_value=False):
+            with self.assertRaises(ii.InstallError) as caught:
+                ii.validate_install_disk("/dev/sda")
+        self.assertIn("live installation medium", str(caught.exception))
+
+    def test_accepts_an_empty_disk(self):
+        self._block_device()
+        with mock.patch.object(ii, "_mounted_sources", return_value=set()), \
+             mock.patch.object(ii, "live_media_disks", return_value={"/dev/sda"}), \
+             mock.patch.object(ii, "disk_in_use", return_value=False), \
+             mock.patch.object(
+                 ii,
+                 "run",
+                 return_value=subprocess.CompletedProcess(
+                     [], 0, stdout=str(40 * 1024**3), stderr=""
+                 ),
+             ):
+            self.assertEqual(ii.validate_install_disk("/dev/vda"), "/dev/vda")
+
+    def test_existing_operating_system_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "usr"))
+            with self.assertRaises(ii.InstallError) as caught:
+                ii._check_target_empty(root)
+        self.assertIn("already contains an operating system", str(caught.exception))
+
+    def test_empty_target_is_accepted(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "boot"))
+            ii._check_target_empty(root)
+
+    def test_target_without_enough_space_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            usage = namedtuple("Usage", "total used free")(
+                0, 0, ii.MIN_ROOT_BYTES - 1
+            )
+            with mock.patch.object(ii.shutil, "disk_usage", return_value=usage), \
+                 mock.patch.object(
+                     ii.os, "statvfs",
+                     return_value=mock.Mock(
+                         f_bavail=(ii.MIN_ROOT_BYTES - 1) // 4096,
+                         f_frsize=4096,
+                     ),
+                 ):
+                with self.assertRaises(ii.InstallError) as caught:
+                    ii._check_disk_space(root)
+        self.assertIn("too small", str(caught.exception))
 
 
 if __name__ == "__main__":

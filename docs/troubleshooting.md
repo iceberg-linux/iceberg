@@ -60,12 +60,14 @@ with a preflight `skopeo inspect --no-creds`:
    403, the package has not been published at all. This is a publishing
    problem, not a user credential problem.
 
-2. **A stale container credential is being used.** The preflight ignores
-   credentials; the actual `podman pull` does not. Remove a bad entry with:
+2. **A stale container credential is being used.** The installer asks skopeo
+   for the manifest anonymously on ghcr.io; a stale credential can still
+   interfere with a registry that requires authentication. Remove a bad entry
+   with:
 
    ```sh
    podman logout ghcr.io
-   podman pull ghcr.io/iceberg-linux/iceberg:45
+   skopeo inspect --no-creds docker://ghcr.io/iceberg-linux/iceberg:45
    ```
 
    Do not ask users to create a GitHub token. If an image is genuinely public,
@@ -147,26 +149,26 @@ it). Every command is logged with an `iceberg-install:` prefix. Common causes:
 - The chosen image tag does not exist for the architecture.
 - A LUKS passphrase that does not meet the eight-character minimum.
 
-A failed pull happens before the target is modified. A failure after
-`bootc install to-filesystem` starts leaves an incomplete deployment; reformat
-and retry.
+A failed download happens before the target is modified when temporary storage
+is used. In direct mode the target is partitioned before the download starts.
+A failure after `bootc install to-filesystem` starts leaves an incomplete
+deployment; reformat and retry.
 
-## "The live session ran out of space" during the image pull
+## "Not enough temporary storage" or "staging disk is too small"
 
-The live system keeps its writable layer in RAM. Iceberg sizes that layer to
-80% of RAM and downloads the whole image there before partitioning, because a
-failed download must not leave a half-installed disk. The uncompressed images
-are roughly 3 GiB (console), 5.5 GiB (LXQt, GNOME) and 6.7 GiB (KDE), so the
-live session needs 8 GiB of RAM for console, 12 GiB for LXQt or GNOME and
-16 GiB for KDE. A machine with less memory reports the ENOSPC condition
-explicitly instead of failing later, and the target disk has not been touched
-at that point. Boot the live medium with more memory and retry.
+Staged mode downloads the image to a disk-backed area before partitioning. The
+area must have at least 8 GiB, or about 1.15 times the compressed image size
+plus 192 MiB if that is larger. Choose a larger second disk, or choose the
+direct option in the TUI. The target disk has not been modified when this check
+fails.
+
+## "The installation ran out of space"
 
 The multi-gigabyte import scratch files that bootc and containers/image write
 to `/var/tmp` are staged on the target disk for the duration of the install, so
-they do not consume live RAM. Errors later in the install that mention "no
-space left" therefore mean the target disk is too small, not that the machine
-needs more memory.
+they do not consume live RAM. "No space left" during the import means the
+target disk is too small, not that the machine needs more memory. Use a larger
+target (40 GiB or more for a desktop edition).
 
 During boot, dracut prints two misleading lines about
 `/run/initramfs/overlayfs` and `/run does not exist` when this sized overlay is

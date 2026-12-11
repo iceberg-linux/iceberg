@@ -74,6 +74,22 @@ fi
 
 INSTALL_LOG="$WORK/install-${DESKTOP}.log"
 CONFIG="$WORK/autotest-${DESKTOP}.json"
+
+# Disk-backed staging for the live session.  Without a scratch disk the
+# installer streams the image directly into the target; with one it downloads
+# and verifies the image before partitioning.  Both paths use constant memory.
+STAGING="${STAGING:-1}"
+SCRATCH_ARGS=()
+STAGING_DEVICE=""
+SCRATCH_SIZE="${SCRATCH_SIZE:-20G}"
+if [ "$STAGING" = "1" ]; then
+    SCRATCH="$WORK/scratch-${DESKTOP}.qcow2"
+    rm -f "$SCRATCH"
+    qemu-img create -f qcow2 "$SCRATCH" "$SCRATCH_SIZE" >/dev/null
+    SCRATCH_ARGS=(-drive "file=$SCRATCH,if=virtio,format=qcow2")
+    STAGING_DEVICE="/dev/vdc"
+fi
+
 if [ "${ENCRYPT:-0}" = "1" ]; then
     ENCRYPT_JSON=true
     LUKS_PASSPHRASE="${LUKS_PASSPHRASE:-iceberg-test-passphrase}"
@@ -84,6 +100,7 @@ fi
 cat > "$CONFIG" <<EOF
 {
   "disk": "/dev/vda",
+  "staging_device": "${STAGING_DEVICE}",
   "registry": "${GUEST_REGISTRY}",
   "root": "/mnt/target",
   "desktop": "${DESKTOP}",
@@ -106,20 +123,13 @@ EOF
 SEED="$WORK/seed-${DESKTOP}.img"
 make_seed_image "$SEED" "$CONFIG"
 
-# Disk-backed container storage for the live session.  Pulling the selected
-# image into the RAM-backed live overlay would need several GB of RAM; a small
-# scratch virtio disk keeps the test realistic on ordinary hosts.
-SCRATCH="$WORK/scratch-${DESKTOP}.qcow2"
-rm -f "$SCRATCH"
-qemu-img create -f qcow2 "$SCRATCH" 20G >/dev/null
-
 say "installing $DESKTOP from $IMAGE over UEFI (timeout ${TIMEOUT:-1800}s)"
 say "iso $ISO sha256 $(sha256sum "$ISO" | awk '{print $1}')"
 set +e
 run_qemu_serial_file "$INSTALL_LOG" "${TIMEOUT:-1800}" \
     -drive "file=$DISK,if=virtio,format=qcow2" \
     -drive "file=$SEED,if=virtio,format=raw,readonly=on" \
-    -drive "file=$SCRATCH,if=virtio,format=qcow2" \
+    "${SCRATCH_ARGS[@]}" \
     -cdrom "$ISO" \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
     -boot order=d
@@ -150,6 +160,6 @@ fi
 if [ "$DESKTOP" != "console" ]; then
     BOOT_ARGS+=(--desktop "$DESKTOP")
 fi
-python3 "$(dirname "$0")/boot-installed.py" "${BOOT_ARGS[@]}"
+"$PYTHON" "$(dirname "$0")/boot-installed.py" "${BOOT_ARGS[@]}"
 
 say "PASS: $DESKTOP installed and booted"

@@ -72,22 +72,35 @@ tests/qemu/run-live.sh
 # Automated install + boot verification for one desktop
 DESKTOP=lxqt REGISTRY=localhost:5000 tests/qemu/install-test.sh
 
+# Low-memory staged install (2 GiB guest)
+DESKTOP=console REGISTRY=localhost:5000 MEMORY=2048 tests/qemu/install-test.sh
+
+# Direct mode (no staging disk)
+DESKTOP=console REGISTRY=localhost:5000 MEMORY=2048 STAGING=0 tests/qemu/install-test.sh
+
 # Real switch/update and rollback across two image builds
 DESKTOP=lxqt tests/qemu/update-test.sh
 ```
+
+The harness runs the boot checks with `python3`, which must have `pexpect`
+installed. If a development shell puts a virtualenv first on `PATH`, set
+`PYTHON=/usr/bin/python3` (or another interpreter with `pexpect`) for the test.
 
 `install-test.sh` boots the live ISO **through real UEFI firmware** and runs the
 non-interactive installer against a scratch virtio disk. It then boots the
 installed disk and logs in over the serial console. The test configuration is
 passed on a small FAT volume labelled `ICBAUTOTEST` rather than on the
-kernel command line, because a firmware boot has no custom `-append` line. A
-third virtio disk is attached for the live session's container storage, so the
-multi-gigabyte image pull does not have to fit in the RAM-backed live overlay.
-The installer also binds a directory on the freshly formatted target over the
-live `/var/tmp` while bootc imports the image, because containers/image stages
-large blobs there regardless of `TMPDIR` and bootc mirrors the host's
-`/var/tmp` into its install namespace. Without that bind, importing a desktop
-image exhausts the live RAM overlay even when the target has free space.
+kernel command line, because a firmware boot has no custom `-append` line.
+
+By default the harness attaches a second virtio disk (`STAGING=1`) that the
+installer formats and uses for the downloaded image. The image is verified
+before the target is partitioned. Set `STAGING=0` to test direct mode, where the
+installer streams the image into the target after partitioning. Both modes use
+constant memory; the harness records `AnonPages`, `MemAvailable` and the
+installer's own peak RSS in the serial log. The installer also binds a directory
+on the freshly formatted target over the live `/var/tmp` while bootc imports
+the image, because containers/image stages large blobs there regardless of
+`TMPDIR`.
 It verifies:
 
 - the installer reports `OK: installation finished`,
@@ -112,6 +125,22 @@ original build is active.
 The update test requires a local registry reachable from the guest at
 `10.0.2.2:5000`. It is not run automatically on hosts without KVM.
 
+Negative-path tests use `tests/qemu/failure-test.sh`. They attach an empty raw
+target disk, record the first and last MiB, and check that the disk is unchanged
+after the installer fails:
+
+```sh
+MODE=insufficient-staging tests/qemu/failure-test.sh
+MODE=missing-image        tests/qemu/failure-test.sh
+MODE=interrupt REGISTRY=localhost:5000 tests/qemu/failure-test.sh
+```
+
+`insufficient-staging` attaches a 2 GiB scratch disk; `missing-image` omits
+staging entirely and fails before the partition step; `interrupt` kills QEMU
+while `skopeo` is downloading. Memory use is measured by the live harness, which
+samples `AnonPages` and `MemAvailable` and prints an `ICEBERG-MEM:` line from
+the installer's own peak RSS.
+
 ## CI
 
 | Workflow | What it runs | Runner |
@@ -132,23 +161,40 @@ passing unless the command actually completed successfully.
 
 | Date | Check | Command | Result |
 | --- | --- | --- | --- |
-| 2026-12-06 | Static validation | `python3 tests/validate.py` | pass (15 checks) |
-| 2026-12-06 | Installer unit tests | `python3 -m unittest discover -s tests -v` | pass (56 tests) |
-| 2026-12-06 | Shell/Python syntax | `bash -n`, `py_compile` | pass |
-| 2026-12-06 | Live ISO build | `just iso` | pass (1.6 G, label `ICEBERG-LIVE`, sha256 `6251c43c1e9ddad6bb814e3260a45bffbd34508ffda2fa24f4a15a6e7aecbe35`) |
-| 2026-12-06 | QEMU LXQt install + boot (build 18) | `DESKTOP=lxqt REGISTRY=localhost:5000 tests/qemu/install-test.sh` | pass (`ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`, `ICEBERG-WALLPAPER-OK`) |
-| 2026-12-06 | QEMU GNOME install + boot (build 18) | `DESKTOP=gnome REGISTRY=localhost:5000 tests/qemu/install-test.sh` | pass (`ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`, `ICEBERG-WALLPAPER-OK`) |
-| 2026-12-06 | QEMU console install + boot (build 18) | `DESKTOP=console REGISTRY=localhost:5000 tests/qemu/install-test.sh` | pass (`ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`) |
-| 2026-12-06 | QEMU KDE install + boot (build 18) | `DESKTOP=kde REGISTRY=localhost:5000 tests/qemu/install-test.sh` | install pass; boot assertions pass in a boot-only rerun after the harness shutdown timeout was raised (`ICEBERG-WALLPAPER-OK` and the same markers) |
-| 2026-12-06 | QEMU LUKS2 install + boot (build 18) | `REGISTRY=localhost:5000 tests/qemu/luks-test.sh` | pass (`LUKS2 enabled`; one passphrase prompt; `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`) |
-| 2026-12-06 | QEMU Secure Boot install + boot (build 18) | `REGISTRY=localhost:5000 tests/qemu/secureboot-test.sh` | pass (`ICEBERG-SECUREBOOT-ON`, `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`) |
-| 2026-12-06 | QEMU TUI auto-start (build 18) | `tests/qemu/tui-test.sh` | pass (`ICEBERG-TUI-CHECK: OK: TUI installer started on tty1`) |
-| 2026-12-06 | Anonymous GHCR pulls | `skopeo inspect --no-creds docker://ghcr.io/iceberg-linux/<image>:45` | pass for `iceberg`, `iceberg-kde`, `iceberg-lxqt` and `iceberg-console` (revision `318dc91ae55b`) |
-| 2026-12-06 | QEMU update + rollback | `DESKTOP=lxqt tests/qemu/update-test.sh` | not run in this release cycle |
+| 2026-12-10 | Static validation | `/usr/bin/python3 tests/validate.py` | pass (15 checks) |
+| 2026-12-10 | Installer unit tests | `python3 -m unittest discover -s tests` | pass (83 tests) |
+| 2026-12-10 | Shell/Python syntax | `bash -n tests/qemu/*.sh`, `py_compile` | pass |
+| 2026-12-10 | Live ISO build | `just iso` | pass (1.6 G, label `ICEBERG-LIVE`, sha256 `bb77fbc0929671a3459cd214e05d0fdd33f73e8a04b5bf78346b4a13f84cfaa7`) |
+| 2026-12-10 | QEMU console staged, 2 GB | `PYTHON=/usr/bin/python3 DESKTOP=console REGISTRY=localhost:5000 MEMORY=2048 tests/qemu/install-test.sh` | pass; installer peak RSS 27.2 MiB, largest child 223.6 MiB, peak `AnonPages` 278 MiB, min `MemAvailable` 1293 MiB; `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK` |
+| 2026-12-10 | QEMU console direct, 2 GB | `... MEMORY=2048 STAGING=0 tests/qemu/install-test.sh` | pass; installer peak RSS 27.1 MiB, largest child 187.3 MiB, peak `AnonPages` 247 MiB, min `MemAvailable` 1336 MiB; same boot markers |
+| 2026-12-10 | QEMU LXQt staged, 2 GB | `... DESKTOP=lxqt MEMORY=2048 tests/qemu/install-test.sh` | pass; installer peak RSS 27.2 MiB, largest child 349.8 MiB, peak `AnonPages` 404 MiB, min `MemAvailable` 1152 MiB; `ICEBERG-WALLPAPER-OK` plus the same markers |
+| 2026-12-10 | QEMU GNOME staged, 4 GB | `... DESKTOP=gnome MEMORY=4096 tests/qemu/install-test.sh` | pass; installer peak RSS 27.2 MiB, largest child 363.6 MiB, peak `AnonPages` 418 MiB, min `MemAvailable` 2955 MiB; `ICEBERG-WALLPAPER-OK` plus the same markers |
+| 2026-12-10 | QEMU KDE staged, 4 GB | `... DESKTOP=kde MEMORY=4096 tests/qemu/install-test.sh` | pass; installer peak RSS 27.2 MiB, largest child 448.0 MiB, peak `AnonPages` 502 MiB, min `MemAvailable` 2827 MiB; `ICEBERG-WALLPAPER-OK` plus the same markers |
+| 2026-12-10 | QEMU console staged, 8 GB | `... MEMORY=8192 tests/qemu/install-test.sh` | pass; installer peak RSS 27.3 MiB, largest child 225.8 MiB, peak `AnonPages` 279 MiB, min `MemAvailable` 7102 MiB |
+| 2026-12-10 | QEMU LUKS2 + boot, 4 GB | `PYTHON=/usr/bin/python3 REGISTRY=localhost:5000 MEMORY=4096 tests/qemu/luks-test.sh` | pass; encrypted install, one passphrase prompt, all boot assertions |
+| 2026-12-10 | QEMU Secure Boot + boot, 4 GB | `PYTHON=/usr/bin/python3 REGISTRY=localhost:5000 MEMORY=4096 tests/qemu/secureboot-test.sh` | pass (`ICEBERG-SECUREBOOT-ON` and the standard boot markers); installer peak RSS 26.9 MiB, largest child 198.0 MiB, peak `AnonPages` 251 MiB, min `MemAvailable` 3083 MiB |
+| 2026-12-10 | QEMU TUI auto-start | `tests/qemu/tui-test.sh` | pass (`ICEBERG-TUI-CHECK: OK: TUI installer started on tty1`) |
+| 2026-12-10 | Anonymous GHCR pulls | `skopeo inspect --no-creds docker://ghcr.io/iceberg-linux/<image>:45` | pass for `iceberg`, `iceberg-kde`, `iceberg-lxqt` and `iceberg-console` |
+| 2026-12-10 | Failure: insufficient staging | `MODE=insufficient-staging tests/qemu/failure-test.sh` | pass; target first/last MiB unchanged |
+| 2026-12-10 | Failure: missing image | `MODE=missing-image tests/qemu/failure-test.sh` | pass; target first/last MiB unchanged |
+| 2026-12-10 | Failure: interrupted download | `MODE=interrupt REGISTRY=localhost:5000 tests/qemu/failure-test.sh` | pass; QEMU killed during the download, target first/last MiB unchanged |
+| 2026-12-11 | QEMU update + rollback | `PYTHON=/usr/bin/python3 DESKTOP=lxqt tests/qemu/update-test.sh` | pass; installed `v1`, switched to `v2`, rolled back to `v1`; install peak `AnonPages` 424 MiB, min `MemAvailable` 2960 MiB |
 
-The QEMU rows above all used the build-18 ISO
-(`6251c43c1e9ddad6bb814e3260a45bffbd34508ffda2fa24f4a15a6e7aecbe35`). Earlier
-build-15 results were superseded by this run.
+All QEMU rows above used ISO sha256
+`bb77fbc0929671a3459cd214e05d0fdd33f73e8a04b5bf78346b4a13f84cfaa7`. Results
+from the 2026-12-06 build-18 ISO used the previous installer, which pulled the
+whole image into the RAM-backed live layer, and are superseded by this run.
+
+Observed live-installer memory in these runs: the Python installer peaked at
+about 27 MiB RSS; the largest child process (skopeo or bootc) peaked between
+187 and 448 MiB depending on the image; peak guest `AnonPages` ranged from 247
+to 502 MiB. In the 2 GiB guests, minimum `MemAvailable` remained above 1.1 GiB
+while installing the console and LXQt images. These figures describe this ISO
+and these images only; they are not a guarantee for other hardware or future
+image sizes.
+
+A 16 GiB guest was not practical on the 11 GiB test host. The 8 GiB console run
+exercises the high-memory end without changing the memory bound.
 
 ## Known test gaps
 

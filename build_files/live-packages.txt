@@ -34,5 +34,7 @@ shim-x64
 mtools
 
 # Installing the target image
-podman
+# skopeo downloads and verifies the image into disk-backed staging; bootc
+# (from the base image) imports it into the target ostree repository.
 skopeo
+podman

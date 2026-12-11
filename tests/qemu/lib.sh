@@ -8,6 +8,10 @@ ISO="${ISO:-$ROOT/output/iceberg-1.0.iso}"
 MEMORY="${MEMORY:-4096}"
 CPUS="${CPUS:-2}"
 DESKTOP="${DESKTOP:-lxqt}"
+# Interpreter used for the pexpect-based boot checks.  Some development shells
+# put a virtualenv first on PATH; PYTHON lets the caller pick the interpreter
+# that actually has pexpect installed.
+PYTHON="${PYTHON:-python3}"
 TEST_USER="${TEST_USER:-test}"
 TEST_PASSWORD="${TEST_PASSWORD:-Iceberg-7f3Kx9}"
 TEST_HOSTNAME="${TEST_HOSTNAME:-iceberg-test}"
@@ -91,11 +95,9 @@ make_seed_image() {
     mcopy -i "$image" "$config" ::/autotest.json
 }
 
-# Run QEMU to completion, capturing the serial console to a file.
-# Arguments: logfile, timeout-seconds, extra qemu arguments...
-run_qemu_serial_file() {
-    local log="$1" timeout="$2"
-    shift 2
+# Build the common QEMU arguments (firmware, memory, serial) into QEMU_ARGS.
+# Callers append their own drives and devices.
+qemu_base_args() {
     local machine="q35,accel=$(qemu_accel)"
     local firmware_args=()
     if [ "${SECURE_BOOT:-0}" = "1" ]; then
@@ -104,15 +106,26 @@ run_qemu_serial_file() {
         machine="${machine},smm=on"
         firmware_args=(-global driver=cfi.pflash01,property=secure,value=on)
     fi
+    QEMU_ARGS=(
+        -machine "$machine"
+        -cpu max
+        -m "$MEMORY" -smp "$CPUS"
+        "${firmware_args[@]}"
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
+        -drive "if=pflash,format=raw,file=$OVMF_VARS"
+        -display none -monitor none -no-reboot
+    )
+}
+
+# Run QEMU to completion, capturing the serial console to a file.
+# Arguments: logfile, timeout-seconds, extra qemu arguments...
+run_qemu_serial_file() {
+    local log="$1" timeout="$2"
+    shift 2
+    qemu_base_args
     rm -f "$log"
     timeout --foreground "$timeout" qemu-system-x86_64 \
-        -machine "$machine" \
-        -cpu max \
-        -m "$MEMORY" -smp "$CPUS" \
-        "${firmware_args[@]}" \
-        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
-        -drive "if=pflash,format=raw,file=$OVMF_VARS" \
-        -display none -monitor none -no-reboot \
+        "${QEMU_ARGS[@]}" \
         -serial "file:$log" \
         "$@"
 }

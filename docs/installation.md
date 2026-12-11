@@ -7,20 +7,25 @@
   smaller targets. The image is also staged temporarily on the target disk
   while it is imported, so 40 GiB is recommended for the desktop editions.
 - At least 2 GiB of RAM to run the installed LXQt system; 4 GiB is recommended
-  for GNOME and KDE Plasma. The live installer downloads the selected image
-  into its RAM-backed writable layer (80% of RAM) before partitioning, so the
-  live session needs enough memory for that image: 8 GiB for the console
-  image, 12 GiB for LXQt or GNOME and 16 GiB for KDE. The installer keeps the
-  large import scratch files on the target disk, not in RAM.
-- Wired or wireless network access. The installer pulls the selected image from
-  `ghcr.io` during installation. Iceberg images are public: no GitHub account or
-  token is required.
+  for GNOME and KDE Plasma. The live installer keeps memory use bounded: it
+  streams the image to disk-backed temporary storage or directly into the
+  target and never holds the whole image in RAM. The live session itself is
+  console-only. Measured installer memory figures for each tested edition are
+  in [testing.md](testing.md).
+- Wired or wireless network access. The installer downloads the selected image
+  from `ghcr.io` during installation. Iceberg images are public: no GitHub
+  account or token is required.
 - A target disk whose contents may be erased. The installer validates that the
   target does not already contain an operating system, but partitioning is
   destructive.
 
-The live session is not persistent. Nothing is written to internal disks until
-the confirmation screen is accepted.
+The live session is not persistent. In the recommended workflow the target is
+not written until the image has been downloaded and verified. A second disk (or
+an existing writable filesystem on another disk) can be selected as temporary
+storage in the TUI; it is erased and used only for the download. Without one,
+the installer offers a direct mode that partitions the target before the
+download, so a failed download can leave an incomplete partition table. The TUI
+warns before using that mode.
 
 ## Creating the USB stick
 
@@ -47,33 +52,46 @@ step where that is safe.
 2. **Network** — verifies that `ghcr.io:443` is reachable. If it is not, the
    installer can bring up an Ethernet or Wi-Fi interface through NetworkManager
    and then retry.
-3. **Disk** — lists whole disks with size and model. Mounted disks are shown as
-   in use and are rejected. The selected disk is erased.
-4. **Edition** — GNOME, KDE Plasma, LXQt or Console. This selects the image to
+3. **Disk** — lists whole disks with size and model. Mounted disks and the
+   live medium are shown as in use and are rejected. The selected disk is
+   erased.
+4. **Temporary storage** — optionally select a second whole disk for the
+   downloaded image. A second disk lets the installer download and verify the
+   complete image before the target is touched. The target disk and the live
+   medium are never offered. If no second disk is available, the direct option
+   partitions the target before downloading; the TUI warns explicitly.
+5. **Edition** — GNOME, KDE Plasma, LXQt or Console. This selects the image to
    install, not a package set to merge.
-5. **Filesystem** — Btrfs (recommended) or ext4.
-6. **Encryption** — optionally enables LUKS2 on the root partition. The
+6. **Filesystem** — Btrfs (recommended) or ext4.
+7. **Encryption** — optionally enables LUKS2 on the root partition. The
    passphrase must be entered twice and be at least eight characters long.
-7. **User** — a non-root user in the `wheel` group, with a password of at least
+8. **User** — a non-root user in the `wheel` group, with a password of at least
    eight characters. The root account is locked; administration is done with
    `sudo`.
-8. **Hostname**, **timezone** and **keyboard layout** — written into the
+9. **Hostname**, **timezone** and **keyboard layout** — written into the
    installed deployment.
-9. **Summary** — shows every choice and the exact target disk, followed by a
-   second confirmation that all data on the disk will be destroyed.
-10. **Install** — the installer pulls the image before touching the disk,
-    partitions it, creates the filesystem, optionally formats and opens the
-    LUKS2 container, runs `bootc install to-filesystem`, writes
-    hostname/timezone/locale/keyboard, creates the user, configures crypttab and
-    the `rd.luks.name` kernel argument when encryption is enabled, and finalizes
+10. **Summary** — shows every choice, the target disk and the temporary storage,
+    followed by a second confirmation that all data on the target disk will be
+    destroyed.
+11. **Install** — the installer reads the image metadata, checks that the
+    temporary storage is large enough, downloads the image with `skopeo` and
+    verifies the manifest digest and every layer. Only after verification does
+    it partition the disk, create the filesystem, optionally format and open
+    the LUKS2 container, run `bootc install to-filesystem`, write
+    hostname/timezone/locale/keyboard, create the user, configure crypttab and
+    the `rd.luks.name` kernel argument when encryption is enabled, and finalize
     the deployment. The image's generic initramfs already provides the LUKS
-    unlock, so no initramfs rebuild is needed.
-11. **Finish** — remove the installation medium and reboot.
+    unlock, so no initramfs rebuild is needed. The temporary image is removed
+    when the install finishes.
+12. **Finish** — remove the installation medium and reboot.
 
 If a step fails, the installer shows the error, writes the full log to
-`/tmp/iceberg-install.log`, and offers to display it. A failed pull happens
-before the target is modified. A failure during bootc install leaves an
-incomplete deployment; rerun the installer after reformatting the target.
+`/tmp/iceberg-install.log`, and offers to display it. With temporary storage,
+a failed download or checksum verification happens before the target is
+modified. A failure during `bootc install` leaves an incomplete deployment;
+rerun the installer after reformatting the target. In direct mode, the target
+has already been partitioned when the download starts, so a network failure
+leaves an incomplete partition table.
 
 The installer can also be started manually from another VT with
 `sudo iceberg-tui`, and its environment can be checked without installing:
@@ -140,6 +158,7 @@ Example configuration:
 ```json
 {
   "disk": "/dev/vda",
+  "staging_device": "/dev/vdb",
   "desktop": "lxqt",
   "image": "ghcr.io/iceberg-linux/iceberg-lxqt:45",
   "filesystem": "btrfs",
@@ -163,9 +182,17 @@ Example configuration:
 itself. To install into an already prepared target instead, omit `disk` and set
 `root` to a mount point that already has `/boot` and `/boot/efi` mounted below
 it. `filesystem` is one of `btrfs`, `ext4` or `xfs`; `encrypt` requires
-`luks_passphrase` (at least eight characters). The command validates the
-platform, disk, free space and target emptiness before it pulls anything.
-`--dry-run` performs validation only.
+`luks_passphrase` (at least eight characters).
+
+`staging_device` names a whole disk that the installer may erase and use for
+the downloaded image. `staging_dir` names an existing directory on a different
+disk; the installer creates and removes its own files there. Set at most one.
+With either option the image is downloaded and verified before partitioning.
+Omit both to use direct mode, which partitions the target first and then
+streams the image into it. `verify_key` optionally points at a cosign public
+key; the live image must also contain `cosign` for this check. The command
+validates the platform, disk, target and available temporary space before it
+writes anything. `--dry-run` performs validation only.
 
 Do not put the password in a world-readable file. The CLI reads it from the
 JSON, writes it to a `0600` file in a private temporary directory, and the

@@ -15,6 +15,7 @@ selected image into it, and mutates the new deployment through
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -58,7 +59,25 @@ ENCRYPTION_NAME = "iceberg-root"
 ESP_SIZE_MIB = 1024
 BOOT_SIZE_MIB = 1024
 DEFAULT_TARGET = "/mnt/target"
+
+# bootc and containers/image stage multi-gigabyte files in /var/tmp.  During
+# an install that directory is rebound onto the target (or the staging device)
+# instead of the RAM-backed live overlay.  The image itself is never copied
+# through memory: skopeo streams it to disk and bootc streams it into the
+# target ostree repository.
 STAGING_DIRNAME = ".iceberg-install-tmp"
+VAR_TMP_BIND_DIRNAME = ".iceberg-var-tmp"
+
+# Disk-backed temporary storage for the downloaded image.  A staging device is
+# formatted and mounted here; a user-supplied staging directory is used in
+# place.  The mount point is dedicated to this installer.
+IMAGE_STAGING_MOUNT = "/run/iceberg/image-staging"
+# Minimum size offered for a staging disk.  Iceberg images are up to ~3 GB
+# compressed, plus manifest and filesystem overhead.
+STAGING_MIN_BYTES = 8 * 1024**3
+STAGING_HEADROOM = 1.15
+STAGING_EXTRA_BYTES = 192 * 1024**2
+INSTALL_LOCK_PATH = "/run/iceberg-installer.lock"
 
 
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
@@ -70,6 +89,59 @@ LOCALE_RE = re.compile(r"^[A-Za-z0-9_@.-]+$")
 
 class InstallError(RuntimeError):
     """A user-facing installation failure."""
+
+
+@dataclass(frozen=True)
+class ImageInfo:
+    """Registry metadata for the image being installed.
+
+    ``digest`` is the platform manifest digest and ``compressed_bytes`` is the
+    sum of the compressed layer sizes reported by the registry.  Neither
+    requires downloading the image, so the installer can decide whether the
+    staging area is large enough before it writes anything.
+    """
+
+    image: str
+    source: str
+    digest: str
+    compressed_bytes: int
+
+    @property
+    def staging_bytes(self) -> int:
+        return int(self.compressed_bytes * STAGING_HEADROOM) + STAGING_EXTRA_BYTES
+
+
+@dataclass
+class StagingArea:
+    """A writable, disk-backed directory used to stage the image."""
+
+    path: str
+    device: str = ""
+    mounted: bool = False
+    image_dir: str = ""
+
+    def cleanup(self) -> None:
+        if self.image_dir:
+            shutil.rmtree(self.image_dir, ignore_errors=True)
+        try:
+            os.unlink(os.path.join(self.path, ".iceberg-manifest-digest"))
+        except OSError:
+            pass
+        if self.mounted:
+            try:
+                run(["umount", self.path], capture=True)
+            except InstallError as exc:
+                log(f"Warning: could not unmount staging storage {self.path}: {exc}")
+                return
+            try:
+                os.rmdir(self.path)
+            except OSError:
+                pass
+
+
+def _source_ref(image: str) -> str:
+    """Return a skopeo/bootc reference, defaulting to the docker transport."""
+    return image if "://" in image else f"docker://{image}"
 
 
 def log(message: str) -> None:
@@ -349,6 +421,11 @@ def validate_install_disk(disk: str) -> str:
         raise InstallError(
             f"{disk} is currently mounted. Choose a different disk or unmount it first."
         )
+    if os.path.realpath(disk) in live_media_disks():
+        raise InstallError(
+            f"{disk} is the live installation medium.  Choose the disk you want "
+            "to install to, not the medium the installer is running from."
+        )
     if disk_in_use(disk):
         raise InstallError(
             f"{disk} has mounted partitions. Unmount them before installing."
@@ -582,64 +659,452 @@ def prepare_layout(root: str) -> tuple[Mount, Mount | None, Mount | None, bool, 
     return root_mount, boot, efi, btrfs, lines
 
 
-def pull_image(image: str, retries: int = 2) -> None:
-    """Download the target image, with actionable diagnostics on failure.
+def _image_inspect_error(image: str, detail: str) -> InstallError:
+    """Turn a registry error into an actionable explanation."""
+    lowered = detail.lower()
+    if any(token in lowered for token in ("403", "denied", "unauthorized", "forbidden")):
+        return InstallError(
+            f"The registry denied anonymous access to {image}.\n\n"
+            "Iceberg images are public and do not require GitHub credentials.\n"
+            "This usually means the image tag has not been published yet, or\n"
+            "the image name/tag is wrong.  Check it with:\n"
+            f"  skopeo inspect --no-creds docker://{image}\n\n"
+            f"Registry response:\n{detail}"
+        )
+    if any(token in lowered for token in ("manifest unknown", "not found", "name unknown")):
+        return InstallError(
+            f"The image {image} does not exist or the tag is missing.\n"
+            f"Check the edition and tag with:\n"
+            f"  skopeo inspect --no-creds docker://{image}\n\n"
+            f"Registry response:\n{detail}"
+        )
+    return InstallError(
+        f"Could not reach the registry for {image}.\n"
+        "Check the network connection and DNS, then retry.\n\n"
+        f"Registry response:\n{detail}"
+    )
 
-    Public Iceberg images must be pullable anonymously.  For ghcr.io we verify
-    that with ``skopeo inspect --no-creds`` before asking podman for the image,
-    so a missing package or a wrong tag produces an explanation instead of a
-    bare "403 Forbidden".  Registries other than ghcr.io are not preflighted:
-    they may legitimately require credentials or plain HTTP.
+
+def inspect_image(image: str, verify_key: str = "") -> ImageInfo:
+    """Read the manifest digest and layer sizes without downloading layers.
+
+    The result is used to check staging space and to verify the downloaded
+    image.  For ghcr.io the lookup proves anonymous access first, so a missing
+    package or a wrong tag produces an explanation instead of a bare 403.
     """
+    source = _source_ref(image)
+    command = ["skopeo", "inspect", "--retry-times", "1"]
     if image.startswith("ghcr.io/"):
-        log(f"Checking anonymous access to {image}")
-        try:
-            run(
-                ["skopeo", "inspect", "--no-creds", "--retry-times", "1", f"docker://{image}"],
-                capture=True,
-            )
-        except InstallError as exc:
-            detail = str(exc)
-            lowered = detail.lower()
-            if any(token in lowered for token in ("403", "denied", "unauthorized", "forbidden")):
-                raise InstallError(
-                    f"The registry denied anonymous access to {image}.\n\n"
-                    "Iceberg images are public and do not require GitHub credentials.\n"
-                    "This usually means the image tag has not been published yet, or\n"
-                    "the image name/tag is wrong.  Check it with:\n"
-                    f"  skopeo inspect --no-creds docker://{image}\n\n"
-                    f"Registry response:\n{detail}"
-                ) from exc
-            if any(token in lowered for token in ("manifest unknown", "not found", "name unknown")):
-                raise InstallError(
-                    f"The image {image} does not exist or the tag is missing.\n"
-                    f"Check the edition and tag with:\n"
-                    f"  skopeo inspect --no-creds docker://{image}\n\n"
-                    f"Registry response:\n{detail}"
-                ) from exc
-            raise InstallError(
-                f"Could not reach the registry for {image}.\n"
-                "Check the network connection and DNS, then retry.\n\n"
-                f"Registry response:\n{detail}"
-            ) from exc
-
-    log(f"Pulling {image}")
+        command.append("--no-creds")
+    command.extend(
+        [
+            "--format",
+            "{{.Digest}}|{{range .LayersData}}{{.Size}} {{end}}",
+            source,
+        ]
+    )
+    log(f"Inspecting {image}")
     try:
-        run(["podman", "pull", image], retries=retries, retry_delay=3.0)
+        proc = run(command, capture=True)
     except InstallError as exc:
-        if "no space left" in str(exc).lower():
-            raise InstallError(
-                "The live session ran out of space while downloading the image.\n\n"
-                "The live root is RAM-backed and must hold the whole image\n"
-                "before partitioning.  Iceberg images use about 3 GiB\n"
-                "(console), 5.5 GiB (LXQt, GNOME) or 6.7 GiB (KDE) uncompressed,\n"
-                "and the live overlay is 80% of RAM.  Boot the live medium with\n"
-                "8 GiB (console), 12 GiB (LXQt/GNOME) or 16 GiB (KDE) and retry.\n"
-                "The installer has not modified the target disk.\n\n"
-                f"{exc}"
-            ) from exc
+        if image.startswith("ghcr.io/"):
+            raise _image_inspect_error(image, str(exc)) from exc
         raise
-    run(["podman", "image", "exists", image])
+
+    digest = ""
+    sizes: list[int] = []
+    try:
+        digest, raw_sizes = (proc.stdout or "").split("|", 1)
+        digest = digest.strip()
+        sizes = [int(value) for value in raw_sizes.split()]
+    except ValueError as exc:
+        raise InstallError(
+            f"The registry returned an unexpected manifest for {image}."
+        ) from exc
+    if not digest.startswith("sha256:"):
+        raise InstallError(
+            f"The registry did not report a manifest digest for {image}; "
+            "refusing to install an unverifiable image."
+        )
+
+    if verify_key:
+        _verify_signature(image, verify_key)
+
+    info = ImageInfo(
+        image=image,
+        source=source,
+        digest=digest,
+        compressed_bytes=sum(sizes),
+    )
+    log(
+        f"Image {digest[:19]} requires about "
+        f"{info.compressed_bytes / 1024**3:.2f} GiB of staging space"
+    )
+    return info
+
+
+def _verify_signature(image: str, key: str) -> None:
+    """Verify a cosign signature before anything is written to disk.
+
+    The signature covers the manifest digest.  The staged image is later
+    checked against that same digest, so a verified signature still applies
+    to the disk-backed copy.
+    """
+    if not shutil.which("cosign"):
+        raise InstallError(
+            "Signature verification was requested, but cosign is not "
+            "installed in the live environment."
+        )
+    ref = image[len("docker://") :] if image.startswith("docker://") else image
+    log(f"Verifying the signature on {ref}")
+    try:
+        run(["cosign", "verify", "--key", key, ref], retries=1, retry_delay=2.0)
+    except InstallError as exc:
+        raise InstallError(
+            f"The signature on {image} could not be verified with {key}.\n\n{exc}"
+        ) from exc
+
+
+def stage_image(info: ImageInfo, staging: "StagingArea") -> None:
+    """Download the image into disk-backed storage and verify every byte.
+
+    ``skopeo copy`` streams one blob at a time and verifies each blob digest
+    as it writes.  This function then checks the manifest digest reported by
+    the registry and re-hashes every stored blob, so a truncated or corrupted
+    download is rejected before the target disk is touched.
+    """
+    os.makedirs(staging.path, mode=0o700, exist_ok=True)
+    image_dir = tempfile.mkdtemp(prefix="image-", dir=staging.path)
+    staging.image_dir = image_dir
+    digestfile = os.path.join(staging.path, ".iceberg-manifest-digest")
+    try:
+        log(f"Downloading {info.image} to {staging.path}")
+        run(
+            [
+                "skopeo",
+                "copy",
+                "--retry-times",
+                "3",
+                "--digestfile",
+                digestfile,
+                info.source,
+                f"dir:{image_dir}",
+            ],
+            retries=1,
+            retry_delay=5.0,
+        )
+        with open(digestfile, encoding="utf-8") as handle:
+            copied_digest = handle.read().strip()
+        if copied_digest != info.digest:
+            raise InstallError(
+                "The downloaded image does not match the registry manifest.\n\n"
+                f"  registry: {info.digest}\n"
+                f"  download: {copied_digest or '(missing)'}\n\n"
+                "The download may have been truncated or altered.  Nothing "
+                "has been written to the installation disk."
+            )
+        verify_staged_image(image_dir, info.digest)
+    except BaseException:
+        shutil.rmtree(image_dir, ignore_errors=True)
+        staging.image_dir = ""
+        try:
+            os.unlink(digestfile)
+        except OSError:
+            pass
+        raise
+
+
+def verify_staged_image(image_dir: str, expected_digest: str) -> None:
+    """Verify the manifest and every blob of a ``dir:`` image.
+
+    Hashes are computed with a fixed 1 MiB buffer, so memory use is
+    independent of the image size.
+    """
+    manifest_path = os.path.join(image_dir, "manifest.json")
+    try:
+        with open(manifest_path, "rb") as handle:
+            manifest_digest = hashlib.sha256(handle.read()).hexdigest()
+    except OSError as exc:
+        raise InstallError(
+            f"The downloaded image has no readable manifest: {exc}"
+        ) from exc
+    if f"sha256:{manifest_digest}" != expected_digest:
+        raise InstallError(
+            "The downloaded manifest failed its checksum.\n\n"
+            f"  expected: {expected_digest}\n"
+            f"  actual:   sha256:{manifest_digest}"
+        )
+
+    buffer = bytearray(1024 * 1024)
+    verified = 0
+    for name in sorted(os.listdir(image_dir)):
+        path = os.path.join(image_dir, name)
+        if not os.path.isfile(path) or not re.fullmatch(r"[0-9a-f]{64}", name):
+            continue
+        digest = hashlib.sha256()
+        view = memoryview(buffer)
+        try:
+            with open(path, "rb") as handle:
+                while True:
+                    count = handle.readinto(buffer)
+                    if not count:
+                        break
+                    digest.update(view[:count])
+        except OSError as exc:
+            raise InstallError(
+                f"Could not read the downloaded blob {name}: {exc}"
+            ) from exc
+        if digest.hexdigest() != name:
+            raise InstallError(
+                "A downloaded image layer failed its checksum.\n\n"
+                f"  blob:     {name}\n"
+                f"  actual:   {digest.hexdigest()}\n\n"
+                "The download is corrupted.  Nothing has been written to the "
+                "installation disk."
+            )
+        verified += 1
+    if verified == 0:
+        raise InstallError(
+            "The downloaded image contains no layers; refusing to install it."
+        )
+    log(f"Verified the manifest and {verified} image layers")
+
+
+def _findmnt_source(path: str) -> str:
+    try:
+        proc = run(
+            ["findmnt", "-n", "-o", "SOURCE", path],
+            capture=True,
+            check=False,
+        )
+    except InstallError:
+        return ""
+    return (proc.stdout or "").strip()
+
+
+def _parent_disk(path: str) -> str:
+    """Return the whole-disk device that contains ``path``.
+
+    ``lsblk -no PKNAME`` is empty for a whole disk and contains the parent
+    name for a partition.  Missing devices return their real path unchanged.
+    """
+    if not path:
+        return ""
+    try:
+        proc = run(
+            ["lsblk", "-dno", "PKNAME", path],
+            capture=True,
+            check=False,
+        )
+    except InstallError:
+        return os.path.realpath(path)
+    parent = (proc.stdout or "").strip().splitlines()
+    if parent and parent[0]:
+        return os.path.realpath(f"/dev/{parent[0]}")
+    return os.path.realpath(path)
+
+
+def live_media_disks() -> set[str]:
+    """Disks that back the running live installation medium.
+
+    Formatting one of these would destroy the installer while it runs.  The
+    ISO may be mounted as a whole disk, a partition or a loop device, so
+    resolve every candidate to its parent disk and also look for the ISO
+    label.
+    """
+    candidates: set[str] = set()
+    for mountpoint in ("/run/initramfs/live", "/run/initramfs/squashfs", "/sysroot"):
+        source = _findmnt_source(mountpoint)
+        if source.startswith("/dev/"):
+            candidates.add(source)
+    try:
+        proc = run(
+            ["lsblk", "-rno", "PATH,LABEL"],
+            capture=True,
+            check=False,
+        )
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "ICEBERG-LIVE":
+                candidates.add(parts[0])
+    except InstallError:
+        pass
+    return {_parent_disk(path) for path in candidates if path}
+
+
+def validate_staging_device(device: str, target_disk: str, required: int) -> str:
+    """Validate a disk before formatting it for temporary image storage."""
+    device = (device or "").strip()
+    if not device.startswith("/dev/"):
+        raise InstallError(
+            f"The staging device must be a /dev path, not '{device}'."
+        )
+    if not os.path.exists(device):
+        raise InstallError(f"The staging device {device} does not exist.")
+    if not stat.S_ISBLK(os.stat(device).st_mode):
+        raise InstallError(f"{device} is not a block device.")
+
+    real = os.path.realpath(device)
+    try:
+        proc = run(["lsblk", "-dno", "TYPE", real], capture=True, check=False)
+        kind = (proc.stdout or "").strip()
+    except InstallError as exc:
+        raise InstallError(f"Cannot inspect {device}: {exc}") from exc
+    if kind != "disk":
+        raise InstallError(
+            f"{device} is a partition, not a whole disk.  Use the whole disk "
+            "for temporary image storage."
+        )
+
+    if target_disk:
+        target = _parent_disk(target_disk)
+        if real == target:
+            raise InstallError(
+                "The staging device and the installation target are the same "
+                "disk.  Choose a different disk for temporary storage, or let "
+                "the installer download directly to the target."
+            )
+    if real in live_media_disks():
+        raise InstallError(
+            f"{device} is the live installation medium.  Refusing to format "
+            "the disk the installer is running from."
+        )
+    if disk_in_use(real):
+        raise InstallError(
+            f"{device} is mounted or in use.  Unmount it or choose another "
+            "staging disk."
+        )
+    try:
+        size = int(
+            run(["blockdev", "--getsize64", real], capture=True).stdout.strip()
+        )
+    except (InstallError, ValueError):
+        size = 0
+    if size < required:
+        raise InstallError(
+            f"The staging disk {device} is too small: "
+            f"{size / 1024**3:.1f} GiB available, "
+            f"{required / 1024**3:.1f} GiB required for this image.\n\n"
+            "Use a larger staging disk, or let the installer download "
+            "directly to the target disk."
+        )
+    return real
+
+
+def _staging_required(info: ImageInfo) -> int:
+    return max(STAGING_MIN_BYTES, info.staging_bytes)
+
+
+def prepare_image_staging(
+    cfg: "InstallConfig", info: ImageInfo
+) -> StagingArea | None:
+    """Select and prepare disk-backed temporary storage for the image.
+
+    Returns ``None`` when no staging storage is configured.  In that case the
+    installer streams the image directly into the target after partitioning,
+    which still uses bounded memory but cannot verify the blobs before the
+    target is touched.
+    """
+    required = _staging_required(info)
+    if cfg.staging_device:
+        device = validate_staging_device(cfg.staging_device, cfg.disk, required)
+        log(
+            f"Formatting {device} as temporary image storage "
+            f"({required / 1024**3:.1f} GiB required)"
+        )
+        # The device is explicitly dedicated to this install; the TUI says so
+        # before it is selected.
+        run(["wipefs", "-a", device], check=False)
+        run(["mkfs.ext4", "-F", "-L", "ICEBERG-STAGING", device])
+        os.makedirs(IMAGE_STAGING_MOUNT, mode=0o700, exist_ok=True)
+        run(["mount", device, IMAGE_STAGING_MOUNT])
+        area = StagingArea(
+            path=IMAGE_STAGING_MOUNT, device=device, mounted=True
+        )
+    elif cfg.staging_dir:
+        path = os.path.abspath(cfg.staging_dir)
+        if not os.path.isdir(path):
+            raise InstallError(f"The staging directory {path} does not exist.")
+        source = _findmnt_source(path)
+        if source.startswith("/dev/"):
+            source_disk = _parent_disk(source)
+            if cfg.disk and source_disk == _parent_disk(cfg.disk):
+                raise InstallError(
+                    "The staging directory is on the installation target disk. "
+                    "Partitioning that disk would destroy the downloaded image. "
+                    "Choose a directory on a different disk."
+                )
+            if source_disk in live_media_disks():
+                raise InstallError(
+                    "The staging directory is on the live installation medium. "
+                    "Choose a directory on a different disk."
+                )
+        area = StagingArea(path=path)
+    else:
+        log(
+            "No staging disk configured; the image will be streamed directly "
+            "to the target after partitioning"
+        )
+        return None
+
+    free = shutil.disk_usage(area.path).free
+    if free < required:
+        area.cleanup()
+        raise InstallError(
+            f"Not enough temporary storage on {area.path}: "
+            f"{free / 1024**3:.1f} GiB free, "
+            f"{required / 1024**3:.1f} GiB required for this image.\n\n"
+            "Nothing has been written to the installation disk."
+        )
+    log(f"Staging area ready: {area.path} ({free / 1024**3:.1f} GiB free)")
+    return area
+
+
+def cleanup_stale_image_staging() -> None:
+    """Remove staging storage left behind by an interrupted installer.
+
+    Only the installer's dedicated mount points are touched.  A reboot clears
+    them as well, because they live under /run.  A stale /var/tmp bind is
+    unmounted first so a restarted installer does not stack mounts on top of
+    it.
+    """
+    source = _findmnt_source("/var/tmp")
+    if source and (
+        source.startswith(IMAGE_STAGING_MOUNT + "/")
+        or STAGING_DIRNAME in source
+        or VAR_TMP_BIND_DIRNAME in source
+    ):
+        try:
+            run(["umount", "/var/tmp"], capture=True)
+        except InstallError as exc:
+            log(f"Warning: could not unmount stale /var/tmp staging: {exc}")
+
+    if is_mount(IMAGE_STAGING_MOUNT):
+        try:
+            run(["umount", IMAGE_STAGING_MOUNT], capture=True)
+        except InstallError as exc:
+            log(f"Warning: could not unmount stale staging storage: {exc}")
+            return
+    try:
+        os.rmdir(IMAGE_STAGING_MOUNT)
+    except OSError:
+        pass
+
+
+def _bind_var_tmp(path: str) -> str:
+    """Bind a disk-backed directory over /var/tmp for one operation."""
+    bind = os.path.join(path, VAR_TMP_BIND_DIRNAME)
+    os.makedirs(bind, mode=0o700, exist_ok=True)
+    run(["mount", "--bind", bind, "/var/tmp"])
+    return bind
+
+
+def _unbind_var_tmp(bind: str) -> None:
+    try:
+        run(["umount", "/var/tmp"], capture=True)
+    except InstallError as exc:
+        log(f"Warning: could not restore /var/tmp: {exc}")
+    shutil.rmtree(bind, ignore_errors=True)
 
 
 def _finalize_script(
@@ -647,13 +1112,14 @@ def _finalize_script(
     fstab: list[str],
     root_spec: str,
     btrfs: bool,
+    state_dir: str,
     luks_uuid: str | None = None,
 ) -> str:
-    """Generate the shell script executed inside the installed image.
+    """Generate the shell script that finalizes the installed deployment.
 
-    Keeping this script inside the same privileged container as the bootc
-    install means ``bootc install mount`` and ``bootc install finalize`` share
-    one mount namespace and the target is never left half-configured.
+    The script runs on the live host after ``bootc install to-filesystem``.
+    It mounts the new deployment through ``bootc install mount``, mutates it
+    (users, locale, fstab) and then calls ``bootc install finalize``.
     """
     e = shlex.quote
     locale = cfg.locale
@@ -670,7 +1136,7 @@ def _finalize_script(
     script = f"""#!/usr/bin/env bash
 set -euo pipefail
 
-ROOT=/target
+ROOT={e(cfg.root)}
 MNT=/var/mnt/iceberg-installed
 USER={e(cfg.username)}
 FULLNAME={e(fullname)}
@@ -681,7 +1147,7 @@ KBD_LAYOUT={e(keyboard_layout)}
 KBD_VARIANT={e(keyboard_variant)}
 USER_GROUPS={e(groups)}
 FSTAB={e(fstab_text)}
-PASSWORD_HASH_FILE=/run/iceberg/password-hash
+PASSWORD_HASH_FILE={e(os.path.join(state_dir, "password-hash"))}
 ROOT_SPEC={e(root_spec)}
 BTRFS={1 if btrfs else 0}
 BTRFS_OPTIONS={e(BTRFS_OPTIONS)}
@@ -756,9 +1222,9 @@ printf '%s' "$FSTAB" > "$MNT/etc/fstab"
 chmod 0644 "$MNT/etc/fstab"
 
 # --- encryption -------------------------------------------------------------
-# The initramfs must know how to unlock the root device before it can mount
-# it.  Write crypttab into the deployment, force the crypt dracut module, and
-# rebuild the initramfs inside the target (the live initramfs is irrelevant).
+# The image's generic initramfs already contains crypt/cryptsetup/dm-crypt and
+# the rd.luks.name kernel argument added by the installer drives the unlock.
+# Record the container in crypttab so the system knows how to open it.
 if [ -n "$LUKS_UUID" ]; then
     printf '%s UUID=%s none luks,discard\\n' "$LUKS_NAME" "$LUKS_UUID" > "$MNT/etc/crypttab"
     chmod 0600 "$MNT/etc/crypttab"
@@ -821,47 +1287,13 @@ sync
     return script
 
 
-def _podman_install_args(cfg: "InstallConfig", state_dir: str) -> list[str]:
-    args = [
-        "podman",
-        "run",
-        "--rm",
-        "--privileged",
-        "--pid=host",
-        "--ipc=host",
-        "--network=host",
-        "--security-opt",
-        "label=disable",
-        "-v",
-        "/dev:/dev",
-        "-v",
-        "/var/lib/containers:/var/lib/containers",
-        "-v",
-        f"{cfg.root}:/target:rbind",
-        "-v",
-        f"{state_dir}:/run/iceberg:ro",
-    ]
-    # containers/image stages big blobs in /var/tmp regardless of TMPDIR, and
-    # bootc mirrors the live system's /var/tmp into its own mount namespace.
-    # The installer therefore binds a directory on the target disk over the
-    # *live* /var/tmp before starting this container; see _prepare_staging().
-    # A container-local /var/tmp bind would be discarded by that mirror.
-    # Let bootc inside the container see host registry overrides (for example
-    # a local plain-HTTP test registry).  The live system writes these files
-    # before invoking the installer.
-    registries = "/etc/containers/registries.conf.d"
-    if os.path.isdir(registries):
-        args.extend(["-v", f"{registries}:{registries}:ro"])
-    args.extend([cfg.image, "/bin/bash", "/run/iceberg/finalize.sh"])
-    return args
-
-
 def _bootc_install_args(
     cfg: "InstallConfig",
     root_mount: Mount,
     boot: Mount | None,
     btrfs: bool,
     *,
+    source_imgref: str | None = None,
     root_spec: str | None = None,
     luks_uuid: str | None = None,
 ) -> list[str]:
@@ -869,7 +1301,7 @@ def _bootc_install_args(
         "bootc",
         "install",
         "to-filesystem",
-        "/target",
+        cfg.root,
         "--target-imgref",
         cfg.image,
         "--root-mount-spec",
@@ -881,6 +1313,11 @@ def _bootc_install_args(
         # target is remounted read-only before we can configure it.
         "--skip-finalize",
     ]
+    if source_imgref:
+        # With --source-imgref bootc does not look in the live podman store.
+        # It streams the image straight from the staging directory or registry
+        # into the target ostree repository.
+        args.extend(["--source-imgref", source_imgref])
     if boot is not None:
         args.extend(["--boot-mount-spec", boot.spec])
     flags = rootflags_for(root_mount, btrfs)
@@ -898,6 +1335,8 @@ def _bootc_install_args(
         args.extend(["--karg", karg])
     if cfg.skip_fetch_check:
         args.append("--skip-fetch-check")
+    if cfg.enforce_signature:
+        args.append("--enforce-container-sigpolicy")
     return args
 
 
@@ -926,6 +1365,13 @@ class InstallConfig:
     encrypt: bool = False
     luks_passphrase: str = ""
     luks_name: str = ENCRYPTION_NAME
+    # Disk-backed temporary storage for the downloaded image.  Exactly one of
+    # these may be set; both empty means "stream directly to the target".
+    staging_device: str = ""
+    staging_dir: str = ""
+    # Optional cosign public key and bootc signature-policy enforcement.
+    verify_key: str = ""
+    enforce_signature: bool = False
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "InstallConfig":
@@ -948,6 +1394,21 @@ class InstallConfig:
         root = str(data.get("root") or "").strip()
         if not disk and not root:
             raise InstallError("Either 'disk' or a mounted 'root' is required.")
+        staging_device = str(data.get("staging_device") or "").strip()
+        staging_dir = str(data.get("staging_dir") or "").strip()
+        if staging_device and staging_dir:
+            raise InstallError(
+                "Set either 'staging_device' or 'staging_dir', not both."
+            )
+        if staging_device and not staging_device.startswith("/dev/"):
+            raise InstallError(
+                "The staging device must be a whole-disk /dev path."
+            )
+        if staging_dir and not os.path.isabs(staging_dir):
+            raise InstallError("The staging directory must be an absolute path.")
+        verify_key = str(data.get("verify_key") or "").strip()
+        if verify_key and not os.path.isabs(verify_key):
+            raise InstallError("The signature verification key must be a path.")
         encrypt = bool(data.get("encrypt", False))
         luks_passphrase = str(data.get("luks_passphrase") or "")
         if encrypt and len(luks_passphrase) < 8:
@@ -974,6 +1435,10 @@ class InstallConfig:
             filesystem=filesystem,
             encrypt=encrypt,
             luks_passphrase=luks_passphrase,
+            staging_device=staging_device,
+            staging_dir=staging_dir,
+            verify_key=verify_key,
+            enforce_signature=bool(data.get("enforce_signature", False)),
         )
 
 
@@ -1022,12 +1487,11 @@ def _check_target_empty(root: str) -> None:
 def _prepare_staging(root: str) -> str:
     """Move the live session's /var/tmp onto the target disk.
 
-    bootc mirrors the host's /var/tmp into its install namespace because it
-    may create files as large as the container image there, and
-    containers/image deliberately stages large blobs in /var/tmp rather than
-    /tmp (see its internal/tmpdir package).  On the live ISO /var/tmp is part
-    of the RAM-backed overlay, so importing a desktop image can exhaust
-    memory even when the target disk has plenty of room.
+    During the import bootc may create files as large as the container image
+    in /var/tmp, and containers/image deliberately stages large blobs there
+    rather than in /tmp (see its internal/tmpdir package).  On the live ISO
+    /var/tmp is part of the RAM-backed overlay, so importing a desktop image
+    can exhaust memory even when the target disk has plenty of room.
 
     The target has just been formatted and is where the image is going
     anyway.  Bind a directory on it over /var/tmp for the rest of the
@@ -1171,105 +1635,159 @@ def install(
             "Disk encryption requires a LUKS passphrase of at least 8 characters."
         )
 
-    # Validate the disk before downloading anything.  Nothing is written until
-    # the image is in the local store, so a network failure cannot leave a
-    # half-partitioned disk behind.
+    # Validate the disk before downloading anything.  A network failure in
+    # staged mode must leave the target exactly as it was.
     if cfg.disk:
         validate_install_disk(cfg.disk)
         if not cfg.root:
             cfg.root = DEFAULT_TARGET
 
-    progress(0.05)
     log(f"Installing {cfg.desktop} from {cfg.image}")
+    cleanup_stale_image_staging()
 
-    # Pull before touching the target so a network failure leaves the disk
-    # exactly as it was.
-    pull_image(cfg.image)
-    progress(0.20)
-
-    partitions: PartitionResult | None = None
-    if cfg.disk:
-        progress(0.22)
-        partitions = partition_disk(cfg)
-        log(f"Target disk {cfg.disk} prepared")
-
-    root_mount, boot, efi, btrfs, fstab = prepare_layout(cfg.root)
-    _check_disk_space(cfg.root)
-    # Re-check after the Btrfs @root subvolume is mounted: an existing
-    # installation can hide inside a subvolume that was not visible at the
-    # top level.
-    _check_target_empty(cfg.root)
-    if btrfs:
-        log("Btrfs layout prepared: @root @home @log @cache @snapshots")
-    else:
-        log(f"Using {root_mount.fstype} on {root_mount.spec}")
-    progress(0.35)
-
-    luks_uuid = partitions.luks_uuid if partitions else None
-    # The initramfs unlocks the container first, so root= points at the mapper
-    # device rather than at the encrypted partition.
-    root_spec = root_mount.spec
-    if luks_uuid:
-        root_spec = f"/dev/mapper/{cfg.luks_name}"
-        log(f"LUKS2 enabled on {cfg.disk} (mapper {root_spec})")
-
-    state_dir = tempfile.mkdtemp(prefix="iceberg-install-state-")
-    staging: str | None = None
+    lock = _acquire_install_lock()
+    image_area: StagingArea | None = None
     try:
-        os.chmod(state_dir, 0o700)
-        script = _finalize_script(cfg, fstab, root_spec, btrfs, luks_uuid)
-        script_path = os.path.join(state_dir, "finalize.sh")
-        with open(script_path, "w", encoding="utf-8") as handle:
-            handle.write(script)
-        os.chmod(script_path, 0o700)
-        if password_hash:
-            hash_path = os.path.join(state_dir, "password-hash")
-            fd = os.open(hash_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(password_hash + "\n")
+        # Metadata only: digest and compressed layer sizes.  This is a few
+        # kilobytes and lets us reject an image that cannot fit in staging
+        # before writing anything.
+        info = inspect_image(cfg.image, cfg.verify_key)
+        progress(0.08)
 
-        # The finalize script calls bootc install to-filesystem itself, so the
-        # entire install runs in one container and one mount namespace.
-        args = _podman_install_args(cfg, state_dir)
-        bootc_args = _bootc_install_args(
-            cfg, root_mount, boot, btrfs, root_spec=root_spec, luks_uuid=luks_uuid
-        )
-        # Replace the script invocation with a wrapper that runs bootc first.
-        wrapper = (
-            "set -euo pipefail\n"
-            + " ".join(shlex.quote(part) for part in bootc_args)
-            + "\n"
-            + "exec /bin/bash /run/iceberg/finalize.sh\n"
-        )
-        wrapper_path = os.path.join(state_dir, "run.sh")
-        with open(wrapper_path, "w", encoding="utf-8") as handle:
-            handle.write(wrapper)
-        os.chmod(wrapper_path, 0o700)
-        args[-1] = "/run/iceberg/run.sh"
+        image_area = prepare_image_staging(cfg, info)
+        if image_area is not None:
+            # containers/image stages blobs in /var/tmp.  Point that at the
+            # staging disk while downloading, so even the per-blob scratch is
+            # disk-backed.
+            bind = _bind_var_tmp(image_area.path)
+            try:
+                stage_image(info, image_area)
+            finally:
+                _unbind_var_tmp(bind)
+            source_ref = f"dir:{image_area.image_dir}"
+        else:
+            source_ref = info.source
+        progress(0.40)
 
-        staging = _prepare_staging(cfg.root)
-        progress(0.45)
+        partitions: PartitionResult | None = None
+        if cfg.disk:
+            partitions = partition_disk(cfg)
+            log(f"Target disk {cfg.disk} prepared")
+
+        root_mount, boot, efi, btrfs, fstab = prepare_layout(cfg.root)
+        _check_disk_space(cfg.root)
+        # Re-check after the Btrfs @root subvolume is mounted: an existing
+        # installation can hide inside a subvolume that was not visible at the
+        # top level.
+        _check_target_empty(cfg.root)
+        if btrfs:
+            log("Btrfs layout prepared: @root @home @log @cache @snapshots")
+        else:
+            log(f"Using {root_mount.fstype} on {root_mount.spec}")
+        progress(0.50)
+
+        luks_uuid = partitions.luks_uuid if partitions else None
+        # The initramfs unlocks the container first, so root= points at the
+        # mapper device rather than at the encrypted partition.
+        root_spec = root_mount.spec
+        if luks_uuid:
+            root_spec = f"/dev/mapper/{cfg.luks_name}"
+            log(f"LUKS2 enabled on {cfg.disk} (mapper {root_spec})")
+
+        state_dir = tempfile.mkdtemp(prefix="iceberg-install-state-")
+        target_staging: str | None = None
         try:
-            run(args)
-        except InstallError as exc:
-            if "no space left" in str(exc).lower():
-                raise InstallError(
-                    "The installation ran out of space while importing the "
-                    "image.\n\n"
-                    "The target needs room for the image, the temporary copy "
-                    "used during import and the deployment.  Use a larger "
-                    "target disk (40 GiB or more for a desktop edition).\n\n"
-                    f"{exc}"
-                ) from exc
-            raise
-        _rename_efi_boot_entry(cfg)
-        progress(0.95)
+            os.chmod(state_dir, 0o700)
+            script = _finalize_script(
+                cfg, fstab, root_spec, btrfs, state_dir, luks_uuid
+            )
+            script_path = os.path.join(state_dir, "finalize.sh")
+            with open(script_path, "w", encoding="utf-8") as handle:
+                handle.write(script)
+            os.chmod(script_path, 0o700)
+            if password_hash:
+                hash_path = os.path.join(state_dir, "password-hash")
+                fd = os.open(
+                    hash_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(password_hash + "\n")
+
+            bootc_args = _bootc_install_args(
+                cfg,
+                root_mount,
+                boot,
+                btrfs,
+                source_imgref=source_ref,
+                root_spec=root_spec,
+                luks_uuid=luks_uuid,
+            )
+            # bootc pulls from the staging directory (or the registry in
+            # direct mode) straight into the target ostree repository.  It
+            # never copies the whole image through the live podman store.
+            target_staging = _prepare_staging(cfg.root)
+            progress(0.55)
+            try:
+                run(bootc_args)
+                run(["bash", script_path])
+            except InstallError as exc:
+                if "no space left" in str(exc).lower():
+                    raise InstallError(
+                        "The installation ran out of space while importing the "
+                        "image.\n\n"
+                        "The target needs room for the image, the temporary "
+                        "import files and the deployment.  Use a larger target "
+                        "disk (40 GiB or more for a desktop edition), or a "
+                        "larger staging disk.\n\n"
+                        f"{exc}"
+                    ) from exc
+                raise
+            _rename_efi_boot_entry(cfg)
+            progress(0.95)
+        finally:
+            _release_staging(target_staging, cfg.root)
+            shutil.rmtree(state_dir, ignore_errors=True)
     finally:
-        _release_staging(staging, cfg.root)
-        shutil.rmtree(state_dir, ignore_errors=True)
+        if image_area is not None:
+            image_area.cleanup()
+        lock.close()
 
     progress(1.0)
     log("Installation complete.")
+    _log_peak_memory()
+
+
+def _log_peak_memory() -> None:
+    """Report peak RSS once, without depending on external samplers.
+
+    Linux reports ru_maxrss in KiB.  RUSAGE_CHILDREN is the largest single
+    waited-for child (skopeo or bootc), not the sum, which is exactly what
+    matters for the memory bound.
+    """
+    import resource
+
+    self_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    child_peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
+    log(
+        f"ICEBERG-MEM: installer peak RSS {self_peak:.1f} MiB; "
+        f"largest child peak RSS {child_peak:.1f} MiB"
+    )
+
+
+def _acquire_install_lock():
+    """Refuse to run two installers against the same staging mount."""
+    import fcntl
+
+    os.makedirs(os.path.dirname(INSTALL_LOCK_PATH), mode=0o755, exist_ok=True)
+    handle = open(INSTALL_LOCK_PATH, "w", encoding="utf-8")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise InstallError(
+            "Another Iceberg installation is already running."
+        ) from exc
+    return handle
 
 
 def _efi_boot_entries(listing: str, partuuid: str) -> list[tuple[str, str, str]]:
@@ -1297,8 +1815,7 @@ def _rename_efi_boot_entry(cfg: "InstallConfig") -> None:
     is silently ignored with ``-b``), so create an identical entry named
     ``Iceberg Linux`` first and only then delete the Fedora one.  If the
     firmware drops the new entry, the old one is left in place so the machine
-    stays bootable.  This runs on the live system, which has efivarfs mounted;
-    the install container does not.
+    stays bootable.  This runs on the live system, which has efivarfs mounted.
     """
     if not cfg.disk or shutil.which("efibootmgr") is None:
         return

@@ -87,7 +87,9 @@ def main() -> int:
         child.expect(pexpect.EOF, timeout=600)
 
     def build_id() -> str:
-        child.sendline("grep ICEBERG_BUILD_ID /etc/iceberg-release")
+        # An interactive shell may alias grep to --color=auto, which inserts
+        # escape sequences between the key and "=" and defeats the match.
+        child.sendline("command grep ICEBERG_BUILD_ID /etc/iceberg-release")
         child.expect(r"ICEBERG_BUILD_ID=\"([^\"]+)\"")
         value = child.match.group(1)
         child.expect(prompt)
