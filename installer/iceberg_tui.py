@@ -518,7 +518,6 @@ class Installer:
             "The direct option uses constant memory too, but partitions the\n"
             "target before the download and cannot verify the image first.",
             items,
-            height=20,
         )
         if choice == "direct":
             if not self.ui.yesno(

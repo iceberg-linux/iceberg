@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "installer"))
 
@@ -110,6 +111,73 @@ class ValidationTests(unittest.TestCase):
     def test_all_editions_have_images(self):
         for tag, _label in tui.EDITIONS:
             self.assertIn(tag, ii.DEFAULT_IMAGES)
+
+
+class ScriptedDialog(tui.Dialog):
+    """Real Dialog subclass that answers from a list instead of running dialog."""
+
+    def __init__(self, answers):
+        super().__init__()
+        self.answers = list(answers)
+        self.calls: list[list[str]] = []
+
+    def _run(self, args):
+        self.calls.append(list(args))
+        if not self.answers:
+            raise AssertionError("dialog called more often than scripted")
+        return self.answers.pop(0)
+
+
+def staging_disk(path: str = "/dev/vdb", size: int = 12 * 1024**3) -> tui.DiskInfo:
+    return tui.DiskInfo(
+        path=path, size=size, model="test disk", removable=False, in_use=False
+    )
+
+
+class ChooseStagingTests(unittest.TestCase):
+    """Drive the real dialog wrapper so call-site arguments are type-checked.
+
+    A Mock accepts any keyword, which is how the first release candidate shipped
+    a call to ``Dialog.menu(..., height=20)`` and crashed at "Temporary storage".
+    """
+
+    def installer(self, answers):
+        ui = ScriptedDialog(answers)
+        installer = tui.Installer(ui)
+        installer.cfg.disk = "/dev/vda"
+        return installer, ui
+
+    def choose(self, installer, disks):
+        with mock.patch.object(tui, "list_disks", return_value=disks), \
+             mock.patch.object(tui.core, "live_media_disks", return_value=set()), \
+             mock.patch.object(tui.core, "_parent_disk", side_effect=lambda p: p):
+            installer.choose_staging()
+
+    def test_direct_mode_uses_the_real_wrapper_signature(self):
+        installer, ui = self.installer([(0, "direct"), (0, "")])
+        self.choose(installer, [staging_disk()])
+        self.assertEqual(installer.cfg.staging_device, "")
+        menu = next(call for call in ui.calls if "--menu" in call)
+        # The wrapper fixes the geometry; the call site must not invent kwargs.
+        self.assertIn("18", menu)
+        self.assertIn("74", menu)
+
+    def test_selecting_a_staging_disk_records_it(self):
+        installer, ui = self.installer([(0, "/dev/vdb"), (0, "")])
+        self.choose(installer, [staging_disk()])
+        self.assertEqual(installer.cfg.staging_device, "/dev/vdb")
+        self.assertTrue(any("Erase temporary disk" in call for call in ui.calls))
+
+    def test_small_disk_is_not_offered(self):
+        installer, ui = self.installer([(0, "direct"), (0, "")])
+        self.choose(installer, [staging_disk(size=1024**3)])
+        menu = next(call for call in ui.calls if "--menu" in call)
+        self.assertNotIn("/dev/vdb", menu)
+
+    def test_cancelling_the_direct_warning_leaves_no_staging_device(self):
+        installer, _ = self.installer([(0, "direct"), (1, "")])
+        with self.assertRaises(tui.Cancelled):
+            self.choose(installer, [staging_disk()])
 
 
 if __name__ == "__main__":
