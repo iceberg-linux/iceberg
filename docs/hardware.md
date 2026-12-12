@@ -18,8 +18,11 @@ session is needed. The installer streams the selected image to disk-backed
 temporary storage or directly into the target and keeps its own memory use
 bounded, so the live session no longer needs RAM sized for the whole image.
 The installed system itself runs comfortably in the minimum figures above.
-Measured live-installer memory figures are in [testing.md](testing.md); do not
-treat them as a guarantee for untested editions or hardware.
+All four editions, including GNOME and KDE Plasma, have also been installed and
+booted in a 2 GiB guest; the 4 GiB figure for those desktops is the recommended
+minimum for daily use, not a hard installer limit. Measured live-installer
+memory figures are in [testing.md](testing.md); do not treat them as a
+guarantee for untested editions or hardware.
 
 The installer requires 20 GiB of free space; 40 GiB is recommended for the
 desktop editions because the image is staged on the target while it is
