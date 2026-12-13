@@ -1551,7 +1551,7 @@ def _release_staging(staging: str | None, root: str) -> None:
         )
 
 
-def _validate_account_password(username: str, password: str) -> None:
+def validate_account_password(username: str, password: str) -> None:
     """Apply the target's password policy before touching the disk.
 
     The account is created inside the installed image, where PAM runs
@@ -1589,7 +1589,7 @@ def _hash_account_password(password: str) -> str:
     even for a valid password.  Hash the password on the live system instead
     and write the resulting field with ``usermod --password``, which does not
     go through PAM.  The password policy has already been enforced by
-    :func:`_validate_account_password`.
+    :func:`validate_account_password`.
     """
     openssl = shutil.which("openssl") or "/usr/sbin/openssl"
     if not os.path.exists(openssl):
@@ -1624,7 +1624,7 @@ def install(
         raise InstallError("A user account is required.")
     if not cfg.password:
         raise InstallError("A password is required for the user account.")
-    _validate_account_password(cfg.username, cfg.password)
+    validate_account_password(cfg.username, cfg.password)
     # Hash early: a hashing failure must not happen after the target disk has
     # already been partitioned.
     password_hash = _hash_account_password(cfg.password)

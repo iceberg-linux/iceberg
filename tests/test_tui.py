@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Unit tests for the Iceberg TUI installer's pure logic."""
 
+import io
 import os
+import signal
 import sys
 import tempfile
 import unittest
@@ -178,6 +180,85 @@ class ChooseStagingTests(unittest.TestCase):
         installer, _ = self.installer([(0, "direct"), (1, "")])
         with self.assertRaises(tui.Cancelled):
             self.choose(installer, [staging_disk()])
+
+
+class ChooseUserTests(unittest.TestCase):
+    """The password policy must be applied while the form is filled in.
+
+    The first 1.0 ISO only checked length and equality here, so a password
+    containing the user name was accepted and then rejected by pwquality at
+    the start of the install, after every screen had been completed.
+    """
+
+    def test_rejected_password_is_retried_during_setup(self):
+        weak = "iceberg-1234"
+        strong = "Correct-Horse-9"
+        ui = ScriptedDialog(
+            [
+                (0, "iceberg"),  # username
+                (0, ""),  # full name
+                (0, weak),  # password
+                (0, weak),  # confirmation
+                (0, ""),  # msgbox: rejected
+                (0, strong),  # password, second attempt
+                (0, strong),  # confirmation
+            ]
+        )
+        installer = tui.Installer(ui)
+
+        def policy(username, password):
+            if password == weak:
+                raise tui.core.InstallError(
+                    "The password contains the user name in some form"
+                )
+
+        with mock.patch.object(
+            tui.core, "validate_account_password", side_effect=policy
+        ) as check:
+            installer.choose_user()
+
+        self.assertEqual(installer.cfg.username, "iceberg")
+        self.assertEqual(installer.cfg.password, strong)
+        self.assertEqual(check.call_count, 2)
+        messages = [call for call in ui.calls if "--msgbox" in call]
+        self.assertTrue(any("user name" in " ".join(call) for call in messages))
+
+    def test_policy_is_checked_with_the_real_username(self):
+        ui = ScriptedDialog(
+            [(0, "alice"), (0, ""), (0, "S3cure-Pass"), (0, "S3cure-Pass")]
+        )
+        installer = tui.Installer(ui)
+        with mock.patch.object(tui.core, "validate_account_password") as check:
+            installer.choose_user()
+        check.assert_called_once_with("alice", "S3cure-Pass")
+
+
+class TerminalSignalTests(unittest.TestCase):
+    def test_terminal_interrupts_are_ignored(self):
+        signals = (signal.SIGINT, signal.SIGTSTP, signal.SIGQUIT)
+        saved = {sig: signal.getsignal(sig) for sig in signals}
+        try:
+            tui.ignore_terminal_interrupts()
+            for sig in signals:
+                self.assertIs(signal.getsignal(sig), signal.SIG_IGN)
+        finally:
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
+
+
+class FailureLogTests(unittest.TestCase):
+    def test_failure_reason_and_traceback_are_written(self):
+        stream = io.StringIO()
+        try:
+            raise tui.core.InstallError(
+                "The password contains the user name in some form"
+            )
+        except tui.core.InstallError as exc:
+            tui.log_failure(stream, exc)
+        text = stream.getvalue()
+        self.assertIn("InstallError", text)
+        self.assertIn("user name", text)
+        self.assertIn("Traceback", text)
 
 
 if __name__ == "__main__":

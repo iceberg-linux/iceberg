@@ -17,12 +17,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from dataclasses import dataclass
-from typing import Iterable, Sequence
+from typing import Iterable, Sequence, TextIO
 
 sys.path.insert(0, "/usr/libexec/iceberg")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -191,6 +193,32 @@ def validate_user_password(first: str, second: str) -> str:
     if first != second:
         raise ValueError("The two passwords do not match.")
     return first
+
+
+def ignore_terminal_interrupts() -> None:
+    """Make Ctrl+C, Ctrl+Z and Ctrl+\\ harmless while the installer runs.
+
+    The TUI is the only interface on tty1: a stray Ctrl+C used to kill it and
+    leave the user on the live system with every answer lost.  dialog children
+    inherit the ignored disposition, and Cancel/Escape still work inside
+    dialogs, so leaving is an explicit menu choice.
+    """
+    for sig in (signal.SIGINT, signal.SIGTSTP, signal.SIGQUIT):
+        try:
+            signal.signal(sig, signal.SIG_IGN)
+        except (AttributeError, OSError, ValueError):
+            # Not the main thread (unit tests) or unsupported signal.
+            pass
+
+
+def log_failure(stream: TextIO, error: BaseException) -> None:
+    """Write the reason an installation stopped to the installer log."""
+    try:
+        stream.write(f"iceberg-install: {type(error).__name__}: {error}\n")
+        traceback.print_exc(file=stream)
+        stream.flush()
+    except (OSError, ValueError):
+        pass
 
 
 def network_reachable(host: str = "ghcr.io", port: int = 443, timeout: float = 4.0) -> bool:
@@ -604,9 +632,14 @@ class Installer:
             )
             second = self.ui.passwordbox("User password", "Enter the same password again.")
             try:
-                self.cfg.password = validate_user_password(first, second)
+                password = validate_user_password(first, second)
+                # Apply the installed system's policy now, not after the
+                # download and partitioning, so a rejected password costs
+                # nothing and the user can simply try again.
+                core.validate_account_password(self.cfg.username, password)
+                self.cfg.password = password
                 return
-            except ValueError as exc:
+            except (ValueError, core.InstallError) as exc:
                 self.ui.msgbox("User password", str(exc))
 
     def choose_hostname(self) -> None:
@@ -683,6 +716,9 @@ class Installer:
             core.install(self.cfg, progress=progress)
         except BaseException as exc:  # reported to the user below
             error = exc
+            # The dialog says the details are in the log; put the exception
+            # itself there so that promise is true even for early failures.
+            log_failure(logfile, exc)
         else:
             error = None
         finally:
@@ -744,6 +780,9 @@ def environment_check() -> list[str]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # Ctrl+C must not tear down an unattended install or lose a half-filled
+    # form.  Exit is available from the main menu.
+    ignore_terminal_interrupts()
     parser = argparse.ArgumentParser(
         prog="iceberg-tui", description="Iceberg Linux terminal installer"
     )

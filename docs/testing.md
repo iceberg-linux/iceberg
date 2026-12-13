@@ -35,7 +35,9 @@ python3 -m unittest discover -s tests -v
 Covers desktop normalization, hostname/username/locale/timezone validation,
 Btrfs subvolume parsing, fstab generation (including the deliberate absence of a
 `/` entry), the generated `bootc install` arguments, disk partitioning and LUKS
-command sequences, TUI disk parsing, summary generation and passphrase rules.
+command sequences, TUI disk parsing, summary generation, passphrase rules, the
+account password policy applied at entry, ignoring terminal interrupts and
+failure logging.
 These tests do not require root, podman or a network.
 
 ## Image builds and lint
@@ -163,6 +165,9 @@ passing unless the command actually completed successfully.
 | --- | --- | --- | --- |
 | 2026-12-10 | Static validation | `/usr/bin/python3 tests/validate.py` | pass (15 checks) |
 | 2026-12-11 | Installer unit tests | `python3 -m unittest discover -s tests` | pass (87 tests) |
+| 2026-12-13 | Installer unit tests | `python3 -m unittest discover -s tests` | pass (91 tests; adds password-policy-at-entry, Ctrl+C and failure-log tests) |
+| 2026-12-13 | Password policy at entry | scripted `choose_user` driving the real wrapper and `pwscore` | pass; `iceberg-1234` rejected with "contains the user name", strong password accepted on retry |
+| 2026-12-13 | Ctrl+C is ignored | `dialog` in a pty with SIGINT set to `SIG_IGN` before `exec` | pass; dialog survived Ctrl+C and closed with Enter (status 0) |
 | 2026-12-10 | Shell/Python syntax | `bash -n tests/qemu/*.sh`, `py_compile` | pass |
 | 2026-12-10 | Live ISO build | `just iso` | pass (1.6 G, label `ICEBERG-LIVE`, sha256 `bb77fbc0929671a3459cd214e05d0fdd33f73e8a04b5bf78346b4a13f84cfaa7`) |
 | 2026-12-11 | Live ISO rebuild (TUI fix) | `podman build --target live --build-arg BUILD_ID=da0e09d --build-arg REVISION=da0e09d ... && scripts/build-live-iso.sh` | pass (1.6 G, label `ICEBERG-LIVE`, sha256 `352ae21d0d97270b47b92e807492b52dfe367f5e4495eae83edf815ed5b0fb5d`) |

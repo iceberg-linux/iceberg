@@ -619,7 +619,7 @@ class StagingSelectionTests(unittest.TestCase):
 class PasswordPolicyTests(unittest.TestCase):
     def test_short_password_is_rejected(self):
         with self.assertRaises(ii.InstallError) as caught:
-            ii._validate_account_password("test", "short")
+            ii.validate_account_password("test", "short")
         self.assertIn("at least 8", str(caught.exception))
 
     def test_pwquality_rejection_is_reported(self):
@@ -630,7 +630,7 @@ class PasswordPolicyTests(unittest.TestCase):
              mock.patch.object(ii.os.path, "exists", return_value=True), \
              mock.patch.object(ii.subprocess, "run", return_value=proc):
             with self.assertRaises(ii.InstallError) as caught:
-                ii._validate_account_password("test", "iceberg-test")
+                ii.validate_account_password("test", "iceberg-test")
         self.assertIn("stronger", str(caught.exception))
         self.assertIn("user name", str(caught.exception))
 
@@ -639,7 +639,7 @@ class PasswordPolicyTests(unittest.TestCase):
         with mock.patch.object(ii.shutil, "which", return_value="/usr/sbin/pwscore"), \
              mock.patch.object(ii.os.path, "exists", return_value=True), \
              mock.patch.object(ii.subprocess, "run", return_value=proc):
-            ii._validate_account_password("test", "Iceberg-7f3Kx9")
+            ii.validate_account_password("test", "Iceberg-7f3Kx9")
 
     def test_password_is_hashed_with_openssl(self):
         digest = "$6$salt$" + "a" * 86
@@ -974,7 +974,7 @@ class InstallFlowTests(unittest.TestCase):
     def _patches(self, info, area, stage_side_effect, partition):
         return [
             mock.patch.object(ii, "_check_platform"),
-            mock.patch.object(ii, "_validate_account_password"),
+            mock.patch.object(ii, "validate_account_password"),
             mock.patch.object(ii, "_hash_account_password", return_value=""),
             mock.patch.object(ii, "validate_install_disk"),
             mock.patch.object(ii, "cleanup_stale_image_staging"),
