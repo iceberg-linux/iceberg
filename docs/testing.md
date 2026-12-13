@@ -173,6 +173,9 @@ passing unless the command actually completed successfully.
 | 2026-12-10 | Shell/Python syntax | `bash -n tests/qemu/*.sh`, `py_compile` | pass |
 | 2026-12-10 | Live ISO build | `just iso` | pass (1.6 G, label `ICEBERG-LIVE`, sha256 `bb77fbc0929671a3459cd214e05d0fdd33f73e8a04b5bf78346b4a13f84cfaa7`) |
 | 2026-12-11 | Live ISO rebuild (TUI fix) | `podman build --target live --build-arg BUILD_ID=da0e09d --build-arg REVISION=da0e09d ... && scripts/build-live-iso.sh` | pass (1.6 G, label `ICEBERG-LIVE`, sha256 `352ae21d0d97270b47b92e807492b52dfe367f5e4495eae83edf815ed5b0fb5d`) |
+| 2026-12-13 | Live ISO rebuild (progress/Return) | `podman build --target live --build-arg BUILD_ID=f41dd1d --build-arg REVISION=f41dd1d ... && scripts/build-live-iso.sh` | pass (1.6 G, label `ICEBERG-LIVE`, sha256 `236cc849dce42022c4aa6777dd8f50224036ae13939bd04671137a57f2154eb7`); embedded installer files match the repository |
+| 2026-12-13 | QEMU TUI auto-start | `ISO=output/iceberg-1.0.iso TIMEOUT=600 tests/qemu/tui-test.sh` | pass; TUI installer started on tty1 |
+| 2026-12-13 | QEMU console staged, 2 GB (progress/Return ISO) | `PYTHON=/usr/bin/python3 DESKTOP=console REGISTRY=localhost:5000 MEMORY=2048 tests/qemu/install-test.sh` | pass; progress messages from 2% to 100% with download bytes; `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`; peak `AnonPages` 252 MiB, min `MemAvailable` 1295 MiB |
 | 2026-12-10 | QEMU console staged, 2 GB | `PYTHON=/usr/bin/python3 DESKTOP=console REGISTRY=localhost:5000 MEMORY=2048 tests/qemu/install-test.sh` | pass; installer peak RSS 27.2 MiB, largest child 223.6 MiB, peak `AnonPages` 278 MiB, min `MemAvailable` 1293 MiB; `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK` |
 | 2026-12-10 | QEMU console direct, 2 GB | `... MEMORY=2048 STAGING=0 tests/qemu/install-test.sh` | pass; installer peak RSS 27.1 MiB, largest child 187.3 MiB, peak `AnonPages` 247 MiB, min `MemAvailable` 1336 MiB; same boot markers |
 | 2026-12-10 | QEMU LXQt staged, 2 GB | `... DESKTOP=lxqt MEMORY=2048 tests/qemu/install-test.sh` | pass; installer peak RSS 27.2 MiB, largest child 349.8 MiB, peak `AnonPages` 404 MiB, min `MemAvailable` 1152 MiB; `ICEBERG-WALLPAPER-OK` plus the same markers |
@@ -204,6 +207,15 @@ check, the TUI auto-start test and a console staged 2 GiB install with boot
 verification. Results from the 2026-12-06 build-18 ISO used the previous
 installer, which pulled the whole image into the RAM-backed live layer, and are
 superseded by this run.
+
+The progress/Return installer was then rebuilt from commit `f41dd1d` as ISO
+sha256 `236cc849dce42022c4aa6777dd8f50224036ae13939bd04671137a57f2154eb7`.
+Its embedded installer files match the repository, it passed the TUI auto-start
+test, and a staged console 2 GiB QEMU install produced progress messages from
+2% through 100% (including byte counts during the download) and booted with
+`ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK` and
+`ICEBERG-BOOT-LABEL-OK`. That install peaked at 252 MiB `AnonPages` and left at
+least 1295 MiB `MemAvailable`.
 
 Observed live-installer memory in these runs: the Python installer peaked at
 about 27 MiB RSS; the largest child process (skopeo or bootc) peaked between
