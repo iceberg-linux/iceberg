@@ -176,10 +176,13 @@ class ChooseStagingTests(unittest.TestCase):
         menu = next(call for call in ui.calls if "--menu" in call)
         self.assertNotIn("/dev/vdb", menu)
 
-    def test_cancelling_the_direct_warning_leaves_no_staging_device(self):
-        installer, _ = self.installer([(0, "direct"), (1, "")])
-        with self.assertRaises(tui.Cancelled):
+    def test_return_from_direct_warning_reshows_the_menu(self):
+        installer, ui = self.installer([(0, "direct"), (1, ""), (255, "")])
+        with self.assertRaises(tui.Back):
             self.choose(installer, [staging_disk()])
+        menus = [call for call in ui.calls if "--menu" in call]
+        self.assertEqual(len(menus), 2)
+        self.assertEqual(installer.cfg.staging_device, "")
 
 
 class ChooseUserTests(unittest.TestCase):
@@ -231,6 +234,138 @@ class ChooseUserTests(unittest.TestCase):
         with mock.patch.object(tui.core, "validate_account_password") as check:
             installer.choose_user()
         check.assert_called_once_with("alice", "S3cure-Pass")
+
+    def test_return_at_the_password_goes_back_to_the_full_name(self):
+        ui = ScriptedDialog(
+            [
+                (0, "alice"),
+                (0, ""),
+                (255, ""),  # Return at the first password prompt
+                (0, "Alice"),  # full name, asked again
+                (0, "S3cure-Pass"),
+                (0, "S3cure-Pass"),
+            ]
+        )
+        installer = tui.Installer(ui)
+        with mock.patch.object(tui.core, "validate_account_password"):
+            installer.choose_user()
+        self.assertEqual(installer.cfg.fullname, "Alice")
+        self.assertEqual(installer.cfg.password, "S3cure-Pass")
+
+
+class GaugeProgressTests(unittest.TestCase):
+    def test_update_uses_the_gauge_prompt_protocol(self):
+        stream = io.StringIO()
+        gauge = tui.GaugeProgress(stream)
+        gauge.update(0.42, "Downloading the image")
+        self.assertEqual(
+            stream.getvalue(),
+            "XXX\n42\nDownloading the image - elapsed 0:00\nXXX\n",
+        )
+        gauge.close()
+
+    def test_update_clamps_the_percentage(self):
+        stream = io.StringIO()
+        gauge = tui.GaugeProgress(stream)
+        gauge.update(-1.0, "low")
+        gauge.update(2.0, "high")
+        self.assertIn("\n0\nlow", stream.getvalue())
+        self.assertIn("\n100\nhigh", stream.getvalue())
+        gauge.close()
+
+    def test_close_stops_the_heartbeat(self):
+        gauge = tui.GaugeProgress(io.StringIO())
+        gauge.start()
+        gauge.close()
+        self.assertFalse(gauge._thread.is_alive())
+
+
+class InstallProgressTests(unittest.TestCase):
+    def test_install_drives_the_gauge_and_reports_completion(self):
+        class RecordingStream(io.StringIO):
+            def close(self):
+                pass
+
+        stream = RecordingStream()
+
+        class FakeGauge:
+            def __init__(self):
+                self.stdin = stream
+                self.waited = False
+
+            def wait(self):
+                self.waited = True
+
+        gauge = FakeGauge()
+        ui = mock.Mock(spec=tui.Dialog)
+        ui.gauge.return_value = gauge
+        installer = tui.Installer(ui)
+
+        def fake_install(cfg, progress):
+            progress(0.5, "Installing the system image")
+
+        with tempfile.NamedTemporaryFile("w") as logfile, \
+             mock.patch.object(tui, "LOG_PATH", logfile.name), \
+             mock.patch.dict(os.environ, {"ICEBERG_TUI_NO_REBOOT": "1"}), \
+             mock.patch.object(tui.core, "install", side_effect=fake_install):
+            installer._install()
+
+        self.assertIn(
+            "XXX\n50\nInstalling the system image - elapsed 0:00\nXXX\n",
+            stream.getvalue(),
+        )
+        self.assertTrue(gauge.waited)
+        self.assertIn("Installation complete", ui.msgbox.call_args[0][0])
+
+
+class ConfirmTests(unittest.TestCase):
+    def test_no_returns_to_the_previous_screen(self):
+        installer = tui.Installer(ScriptedDialog([(1, "")]))
+        with self.assertRaises(tui.Back):
+            installer.confirm()
+
+    def test_escape_returns_to_the_previous_screen(self):
+        installer = tui.Installer(ScriptedDialog([(255, "")]))
+        with self.assertRaises(tui.Back):
+            installer.confirm()
+
+
+class RunStepTests(unittest.TestCase):
+    def test_return_repeats_the_previous_step(self):
+        installer = tui.Installer(ScriptedDialog([]))
+        order: list[str] = []
+        names = [
+            "welcome", "network", "choose_disk", "choose_staging",
+            "choose_edition", "choose_filesystem", "choose_encryption",
+            "choose_user", "choose_hostname", "choose_timezone",
+            "choose_keyboard", "confirm",
+        ]
+
+        def make(name: str):
+            def step() -> None:
+                order.append(name)
+                # Return from the filesystem screen once, then continue.
+                if name == "choose_filesystem" and order.count(name) == 1:
+                    raise tui.Back()
+            return step
+
+        for name in names:
+            setattr(installer, name, make(name))
+        installer._install = lambda: order.append("_install")
+        installer.run()
+        expected = (
+            names[:6]
+            + ["choose_edition", "choose_filesystem"]
+            + names[6:]
+            + ["_install"]
+        )
+        self.assertEqual(order, expected)
+
+    def test_return_on_the_first_step_cancels(self):
+        installer = tui.Installer(ScriptedDialog([]))
+        installer.welcome = mock.Mock(side_effect=tui.Back())
+        with self.assertRaises(tui.Cancelled):
+            installer.run()
 
 
 class TerminalSignalTests(unittest.TestCase):

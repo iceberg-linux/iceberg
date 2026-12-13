@@ -356,6 +356,34 @@ class ImageInspectTests(unittest.TestCase):
         self.assertIn("ghcr.io/iceberg-linux/iceberg:45", calls[1])
 
 
+class ProgressTests(unittest.TestCase):
+    def test_format_bytes(self):
+        self.assertEqual(ii._format_bytes(0), "0 B")
+        self.assertEqual(ii._format_bytes(1536), "1.5 KiB")
+        self.assertEqual(ii._format_bytes(2 * 1024**3), "2.0 GiB")
+
+    def test_download_monitor_reports_staged_bytes(self):
+        with tempfile.TemporaryDirectory() as path:
+            with open(os.path.join(path, "blob"), "wb") as handle:
+                handle.write(b"12345")
+            updates: list[tuple[float, str]] = []
+
+            class OneShotStop:
+                calls = 0
+
+                def wait(self, timeout):
+                    self.calls += 1
+                    return self.calls > 1
+
+            ii._monitor_download(
+                path, 10, lambda value, message: updates.append((value, message)),
+                OneShotStop(),
+            )
+            self.assertEqual(len(updates), 1)
+            self.assertAlmostEqual(updates[0][0], 0.23)
+            self.assertIn("5 B / 10 B", updates[0][1])
+
+
 class StageImageTests(unittest.TestCase):
     def test_digest_mismatch_is_rejected_and_cleaned(self):
         info = ii.ImageInfo(
@@ -407,6 +435,40 @@ class StageImageTests(unittest.TestCase):
                     ii.stage_image(info, staging)
             self.assertIn("--digestfile", commands[0])
             self.assertTrue(commands[0][-1].startswith("dir:"))
+
+    def test_progress_callback_receives_the_verification_stage(self):
+        manifest = b"{}"
+        payload = b"layer data"
+        digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
+        info = ii.ImageInfo(
+            image="example.invalid/iceberg:45",
+            source="docker://example.invalid/iceberg:45",
+            digest=digest,
+            compressed_bytes=len(payload),
+        )
+        with tempfile.TemporaryDirectory() as path:
+            staging = ii.StagingArea(path=path)
+            updates: list[tuple[float, str]] = []
+
+            def fake_run(cmd, **kwargs):
+                digestfile = cmd[cmd.index("--digestfile") + 1]
+                with open(digestfile, "w", encoding="utf-8") as handle:
+                    handle.write(digest + "\n")
+                image_dir = cmd[-1].split(":", 1)[1]
+                with open(os.path.join(image_dir, "manifest.json"), "wb") as handle:
+                    handle.write(manifest)
+                blob = hashlib.sha256(payload).hexdigest()
+                with open(os.path.join(image_dir, blob), "wb") as handle:
+                    handle.write(payload)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(ii, "run", side_effect=fake_run):
+                ii.stage_image(
+                    info,
+                    staging,
+                    progress=lambda value, message: updates.append((value, message)),
+                )
+            self.assertIn((0.38, "Verifying the downloaded image"), updates)
 
     def test_interrupted_download_leaves_no_partial_image(self):
         info = ii.ImageInfo(
@@ -998,7 +1060,7 @@ class InstallFlowTests(unittest.TestCase):
         area.cleanup = mock.Mock()  # type: ignore[method-assign]
         calls: list[str] = []
 
-        def stage(_info, _area):
+        def stage(_info, _area, _progress=None):
             calls.append("download+verify")
 
         def partition(_cfg):
@@ -1027,7 +1089,7 @@ class InstallFlowTests(unittest.TestCase):
         area = ii.StagingArea(path="/staging")
         area.cleanup = mock.Mock()  # type: ignore[method-assign]
 
-        def stage(_info, _area):
+        def stage(_info, _area, _progress=None):
             raise ii.InstallError("download failed")
 
         partition = mock.Mock()

@@ -44,8 +44,11 @@ Boot may remain enabled.
 
 The live image boots to a text console on tty1 and starts `iceberg-tui`
 automatically. It uses `dialog`, needs only a keyboard, and fits an 80×24
-terminal. Use the arrow keys and Enter; Cancel/Escape returns to the previous
-step where that is safe.
+terminal. Use the arrow keys and Enter. Menu, input and password screens show
+a **Return** button; it (or Escape) goes back one step and keeps the choices
+already made, so the installer can be corrected without starting over. Only
+the explicit exit in the network menu cancels an installation before it
+starts.
 
 1. **Welcome** — explains the keyboard controls and the destructive nature of
    the installer.
@@ -75,14 +78,16 @@ step where that is safe.
     destroyed.
 11. **Install** — the installer reads the image metadata, checks that the
     temporary storage is large enough, downloads the image with `skopeo` and
-    verifies the manifest digest and every layer. Only after verification does
-    it partition the disk, create the filesystem, optionally format and open
-    the LUKS2 container, run `bootc install to-filesystem`, write
-    hostname/timezone/locale/keyboard, create the user, configure crypttab and
-    the `rd.luks.name` kernel argument when encryption is enabled, and finalize
-    the deployment. The image's generic initramfs already provides the LUKS
-    unlock, so no initramfs rebuild is needed. The temporary image is removed
-    when the install finishes.
+    verifies the manifest digest and every layer. A progress screen stays
+    visible for the whole install and shows the current stage, percentage,
+    downloaded bytes and elapsed time, so a slow download cannot look like a
+    hang. Only after verification does it partition the disk, create the
+    filesystem, optionally format and open the LUKS2 container, run
+    `bootc install to-filesystem`, write hostname/timezone/locale/keyboard,
+    create the user, configure crypttab and the `rd.luks.name` kernel argument
+    when encryption is enabled, and finalize the deployment. The image's
+    generic initramfs already provides the LUKS unlock, so no initramfs rebuild
+    is needed. The temporary image is removed when the install finishes.
 12. **Finish** — remove the installation medium and reboot.
 
 If a step fails, the installer shows the error, writes the full log to

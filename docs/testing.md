@@ -36,8 +36,8 @@ Covers desktop normalization, hostname/username/locale/timezone validation,
 Btrfs subvolume parsing, fstab generation (including the deliberate absence of a
 `/` entry), the generated `bootc install` arguments, disk partitioning and LUKS
 command sequences, TUI disk parsing, summary generation, passphrase rules, the
-account password policy applied at entry, ignoring terminal interrupts and
-failure logging.
+account password policy applied at entry, Return/back step navigation, the
+gauge progress protocol, ignoring terminal interrupts and failure logging.
 These tests do not require root, podman or a network.
 
 ## Image builds and lint
@@ -165,7 +165,9 @@ passing unless the command actually completed successfully.
 | --- | --- | --- | --- |
 | 2026-12-10 | Static validation | `/usr/bin/python3 tests/validate.py` | pass (15 checks) |
 | 2026-12-11 | Installer unit tests | `python3 -m unittest discover -s tests` | pass (87 tests) |
-| 2026-12-13 | Installer unit tests | `python3 -m unittest discover -s tests` | pass (91 tests; adds password-policy-at-entry, Ctrl+C and failure-log tests) |
+| 2026-12-13 | Installer unit tests | `python3 -m unittest discover -s tests` | pass (103 tests; adds gauge-protocol, progress wiring, step-return and confirm-back tests) |
+| 2026-12-13 | Gauge protocol and EOF | `dialog --gauge` in a pty with commands on stdin | pass; stage message and percentage drawn, gauge exited 0 when stdin closed |
+| 2026-12-13 | Return button label | `dialog --cancel-label Return --menu ...` in a pty | pass; "Return" drawn instead of "Cancel" |
 | 2026-12-13 | Password policy at entry | scripted `choose_user` driving the real wrapper and `pwscore` | pass; `iceberg-1234` rejected with "contains the user name", strong password accepted on retry |
 | 2026-12-13 | Ctrl+C is ignored | `dialog` in a pty with SIGINT set to `SIG_IGN` before `exec` | pass; dialog survived Ctrl+C and closed with Enter (status 0) |
 | 2026-12-10 | Shell/Python syntax | `bash -n tests/qemu/*.sh`, `py_compile` | pass |

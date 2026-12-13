@@ -25,9 +25,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Sequence
+
+ProgressCallback = Callable[[float, str], None]
 
 DESKTOPS = ("gnome", "kde", "lxqt", "console")
 
@@ -765,7 +768,58 @@ def _verify_signature(image: str, key: str) -> None:
         ) from exc
 
 
-def stage_image(info: ImageInfo, staging: "StagingArea") -> None:
+def _format_bytes(value: float) -> str:
+    """Short human-readable size for the progress line."""
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            if unit == "B":
+                return f"{value:.0f} {unit}"
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TiB"
+
+
+def _tree_bytes(path: str) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def _monitor_download(
+    image_dir: str,
+    total: int,
+    progress: ProgressCallback,
+    stop: threading.Event,
+) -> None:
+    """Report bytes written to the staging directory while skopeo runs.
+
+    The download is the longest part of a staged install.  Reporting only its
+    start and end made the progress dialog look frozen, so a disk-size sample
+    gives the user a moving meter and a byte counter without touching the
+    streaming code.
+    """
+    started = time.monotonic()
+    while not stop.wait(0.5):
+        done = _tree_bytes(image_dir)
+        fraction = min(1.0, done / total) if total > 0 else 0.0
+        elapsed = max(0.001, time.monotonic() - started)
+        progress(
+            0.08 + 0.30 * fraction,
+            f"Downloading: {_format_bytes(done)} / {_format_bytes(total)} "
+            f"({_format_bytes(done / elapsed)}/s)",
+        )
+
+
+def stage_image(
+    info: ImageInfo,
+    staging: "StagingArea",
+    progress: ProgressCallback | None = None,
+) -> None:
     """Download the image into disk-backed storage and verify every byte.
 
     ``skopeo copy`` streams one blob at a time and verifies each blob digest
@@ -773,26 +827,38 @@ def stage_image(info: ImageInfo, staging: "StagingArea") -> None:
     the registry and re-hashes every stored blob, so a truncated or corrupted
     download is rejected before the target disk is touched.
     """
+    progress = progress or (lambda _value, _message: None)
     os.makedirs(staging.path, mode=0o700, exist_ok=True)
     image_dir = tempfile.mkdtemp(prefix="image-", dir=staging.path)
     staging.image_dir = image_dir
     digestfile = os.path.join(staging.path, ".iceberg-manifest-digest")
     try:
         log(f"Downloading {info.image} to {staging.path}")
-        run(
-            [
-                "skopeo",
-                "copy",
-                "--retry-times",
-                "3",
-                "--digestfile",
-                digestfile,
-                info.source,
-                f"dir:{image_dir}",
-            ],
-            retries=1,
-            retry_delay=5.0,
+        stop = threading.Event()
+        monitor = threading.Thread(
+            target=_monitor_download,
+            args=(image_dir, info.compressed_bytes, progress, stop),
+            daemon=True,
         )
+        monitor.start()
+        try:
+            run(
+                [
+                    "skopeo",
+                    "copy",
+                    "--retry-times",
+                    "3",
+                    "--digestfile",
+                    digestfile,
+                    info.source,
+                    f"dir:{image_dir}",
+                ],
+                retries=1,
+                retry_delay=5.0,
+            )
+        finally:
+            stop.set()
+            monitor.join(timeout=2)
         with open(digestfile, encoding="utf-8") as handle:
             copied_digest = handle.read().strip()
         if copied_digest != info.digest:
@@ -803,6 +869,7 @@ def stage_image(info: ImageInfo, staging: "StagingArea") -> None:
                 "The download may have been truncated or altered.  Nothing "
                 "has been written to the installation disk."
             )
+        progress(0.38, "Verifying the downloaded image")
         verify_staged_image(image_dir, info.digest)
     except BaseException:
         shutil.rmtree(image_dir, ignore_errors=True)
@@ -1614,10 +1681,11 @@ def _hash_account_password(password: str) -> str:
 def install(
     cfg: InstallConfig,
     *,
-    progress: Callable[[float], None] | None = None,
+    progress: ProgressCallback | None = None,
 ) -> None:
     """Perform a complete installation.  Raises InstallError on any failure."""
-    progress = progress or (lambda _value: None)
+    progress = progress or (lambda _value, _message: None)
+    progress(0.02, "Preparing the installation")
 
     _check_platform(cfg)
     if not cfg.username:
@@ -1652,7 +1720,7 @@ def install(
         # kilobytes and lets us reject an image that cannot fit in staging
         # before writing anything.
         info = inspect_image(cfg.image, cfg.verify_key)
-        progress(0.08)
+        progress(0.08, "Image inspected; preparing temporary storage")
 
         image_area = prepare_image_staging(cfg, info)
         if image_area is not None:
@@ -1661,13 +1729,13 @@ def install(
             # disk-backed.
             bind = _bind_var_tmp(image_area.path)
             try:
-                stage_image(info, image_area)
+                stage_image(info, image_area, progress)
             finally:
                 _unbind_var_tmp(bind)
             source_ref = f"dir:{image_area.image_dir}"
         else:
             source_ref = info.source
-        progress(0.40)
+        progress(0.40, "Image downloaded and verified")
 
         partitions: PartitionResult | None = None
         if cfg.disk:
@@ -1684,7 +1752,7 @@ def install(
             log("Btrfs layout prepared: @root @home @log @cache @snapshots")
         else:
             log(f"Using {root_mount.fstype} on {root_mount.spec}")
-        progress(0.50)
+        progress(0.50, "Target disk prepared")
 
         luks_uuid = partitions.luks_uuid if partitions else None
         # The initramfs unlocks the container first, so root= points at the
@@ -1726,7 +1794,12 @@ def install(
             # direct mode) straight into the target ostree repository.  It
             # never copies the whole image through the live podman store.
             target_staging = _prepare_staging(cfg.root)
-            progress(0.55)
+            progress(
+                0.55,
+                "Installing the system image"
+                if image_area is not None
+                else "Downloading and installing the system image",
+            )
             try:
                 run(bootc_args)
                 run(["bash", script_path])
@@ -1743,7 +1816,7 @@ def install(
                     ) from exc
                 raise
             _rename_efi_boot_entry(cfg)
-            progress(0.95)
+            progress(0.95, "Finishing the installation")
         finally:
             _release_staging(target_staging, cfg.root)
             shutil.rmtree(state_dir, ignore_errors=True)
@@ -1752,7 +1825,7 @@ def install(
             image_area.cleanup()
         lock.close()
 
-    progress(1.0)
+    progress(1.0, "Installation complete")
     log("Installation complete.")
     _log_peak_memory()
 
@@ -1928,7 +2001,12 @@ def main_cli(argv: Sequence[str] | None = None) -> int:
                 _check_disk_space(cfg.root)
             log("Configuration is valid.")
             return 0
-        install(cfg, progress=lambda value: log(f"progress {value * 100:.0f}%"))
+        install(
+            cfg,
+            progress=lambda value, message: log(
+                f"progress {value * 100:.0f}% {message}"
+            ),
+        )
     except (OSError, json.JSONDecodeError) as exc:
         print(f"iceberg-install: {exc}", file=sys.stderr)
         return 1

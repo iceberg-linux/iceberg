@@ -21,6 +21,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from dataclasses import dataclass
@@ -55,7 +56,11 @@ COMMON_KEYMAPS = (
 
 
 class Cancelled(Exception):
-    """The user pressed Cancel or Escape."""
+    """The user asked to leave the installer."""
+
+
+class Back(Exception):
+    """The user pressed Return: go to the previous screen."""
 
 
 @dataclass(frozen=True)
@@ -272,8 +277,8 @@ class Dialog:
         self.env.setdefault("TERM", "linux")
 
     def _run(self, args: Sequence[str]) -> tuple[int, str]:
-        # Use dialog's default OK/Cancel and Yes/No labels: they are always
-        # available and avoid depending on optional button-name arguments.
+        # Screens that can go back pass --cancel-label "Return"; the rest use
+        # dialog's standard OK/Yes/No buttons, which are always available.
         cmd = [
             "dialog", "--stdout", "--backtitle", self.backtitle, "--no-collapse"
         ]
@@ -297,38 +302,40 @@ class Dialog:
     def yesno(self, title: str, text: str, *, height: int = 12, width: int = 70) -> bool:
         rc, _ = self._run(["--title", title, "--yesno", text, str(height), str(width)])
         if rc == 255:
-            raise Cancelled()
+            raise Back()
         return rc == 0
 
     def inputbox(
         self, title: str, text: str, initial: str = "", *, height: int = 11, width: int = 70
     ) -> str:
         rc, out = self._run(
-            ["--title", title, "--inputbox", text, str(height), str(width), initial]
+            ["--title", title, "--cancel-label", "Return",
+             "--inputbox", text, str(height), str(width), initial]
         )
         if rc != 0:
-            raise Cancelled()
+            raise Back()
         return out
 
     def passwordbox(self, title: str, text: str, *, height: int = 10, width: int = 60) -> str:
         rc, out = self._run(
-            ["--title", title, "--insecure", "--passwordbox", text, str(height), str(width)]
+            ["--title", title, "--cancel-label", "Return",
+             "--insecure", "--passwordbox", text, str(height), str(width)]
         )
         if rc != 0:
-            raise Cancelled()
+            raise Back()
         return out
 
     def menu(self, title: str, text: str, items: Sequence[tuple[str, str]]) -> str:
         if not items:
-            raise Cancelled()
+            raise Back()
         menu_height = min(max(len(items), 3), 12)
-        args: list[str] = ["--title", title]
+        args: list[str] = ["--title", title, "--cancel-label", "Return"]
         args.extend(["--menu", text or title, "18", "74", str(menu_height)])
         for tag, label in items:
             args.extend([tag, label])
         rc, out = self._run(args)
         if rc != 0 or not out:
-            raise Cancelled()
+            raise Back()
         return out
 
     def gauge(self, stderr: int | None = None) -> subprocess.Popen:
@@ -349,6 +356,52 @@ class Dialog:
         )
 
 
+class GaugeProgress:
+    """Drive dialog's gauge with a stage message, percentage and elapsed time.
+
+    dialog's gauge input protocol is an ``XXX`` line, a percentage line, one
+    or more prompt lines and another ``XXX`` to end the prompt.  The heartbeat
+    keeps the elapsed clock moving during long stages such as the bootc import,
+    where no byte-level progress is available.
+    """
+
+    def __init__(self, stream: TextIO) -> None:
+        self.stream = stream
+        self.lock = threading.Lock()
+        self.started = time.monotonic()
+        self.value = 0
+        self.message = "Preparing the installation"
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._heartbeat, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2)
+
+    def update(self, value: float, message: str) -> None:
+        self.value = max(0, min(100, int(value * 100)))
+        self.message = message
+        self._render()
+
+    def _heartbeat(self) -> None:
+        while not self._stop.wait(5.0):
+            self._render()
+
+    def _render(self) -> None:
+        seconds = int(time.monotonic() - self.started)
+        text = f"{self.message} - elapsed {seconds // 60}:{seconds % 60:02d}"
+        with self.lock:
+            try:
+                self.stream.write(f"XXX\n{self.value}\n{text}\nXXX\n")
+                self.stream.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+
 class Installer:
     def __init__(self, ui: Dialog) -> None:
         self.ui = ui
@@ -362,14 +415,17 @@ class Installer:
             "Welcome to Iceberg Linux.\n\n"
             "This installer runs in a text console, works on low-resolution\n"
             "displays and needs no graphical desktop.\n\n"
-            "Use the arrow keys and Enter to navigate, and Cancel/Escape to go\n"
-            "back.  The installation only starts after a final confirmation.",
+            "Use the arrow keys and Enter to navigate.  The Return button (or\n"
+            "Escape) goes back one step.  The installation only starts after\n"
+            "a final confirmation.",
         )
 
     def network(self) -> None:
         if network_reachable():
             return
         while True:
+            # Return goes back to the welcome screen; only the explicit Exit
+            # item leaves the installer.
             choice = self.ui.menu(
                 "Network",
                 "No network connection was detected.\n\n"
@@ -397,7 +453,10 @@ class Installer:
             )
             return
         items = [(dev, f"{kind} - {state}") for dev, kind, state in devices]
-        device = self.ui.menu("Network interface", "Select an interface to connect.", items)
+        try:
+            device = self.ui.menu("Network interface", "Select an interface to connect.", items)
+        except Back:
+            return
         kind = next(kind for dev, kind, _state in devices if dev == device)
         if kind == "wifi":
             self._connect_wifi(device)
@@ -448,7 +507,10 @@ class Installer:
         if not items:
             self.ui.msgbox("Wi-Fi", "No wireless networks were found.")
             return
-        ssid = self.ui.menu("Wi-Fi network", "Select a wireless network.", items)
+        try:
+            ssid = self.ui.menu("Wi-Fi network", "Select a wireless network.", items)
+        except Back:
+            return
         security = ""
         for line in proc.stdout.splitlines():
             parts = line.split(":")
@@ -457,9 +519,12 @@ class Installer:
                 break
         command = ["device", "wifi", "connect", ssid, "ifname", device]
         if security:
-            password = self.ui.passwordbox(
-                "Wi-Fi password", f"Enter the passphrase for {ssid}."
-            )
+            try:
+                password = self.ui.passwordbox(
+                    "Wi-Fi password", f"Enter the passphrase for {ssid}."
+                )
+            except Back:
+                return
             command.extend(["password", password])
         self._run_nmcli(command)
 
@@ -489,21 +554,25 @@ class Installer:
             if disk.in_use:
                 label += " - unmount before installing"
             items.append((tag, label))
-        choice = self.ui.menu(
-            "Installation disk",
-            "Select the disk that will receive Iceberg Linux.\n"
-            "Every partition and every file on it will be erased.",
-            items,
-        )
-        disk = next(d for d in disks if d.path == choice)
-        self.disk_size = disk.size
-        if disk.in_use:
-            raise core.InstallError(
-                f"{disk.path} has mounted partitions. Unmount it or choose "
-                "another disk."
+        while True:
+            choice = self.ui.menu(
+                "Installation disk",
+                "Select the disk that will receive Iceberg Linux.\n"
+                "Every partition and every file on it will be erased.",
+                items,
             )
-        self.cfg.disk = disk.path
-        self.cfg.root = core.DEFAULT_TARGET
+            disk = next(d for d in disks if d.path == choice)
+            if disk.in_use:
+                self.ui.msgbox(
+                    "Installation disk",
+                    f"{disk.path} has mounted partitions. Unmount it or "
+                    "choose another disk.",
+                )
+                continue
+            self.disk_size = disk.size
+            self.cfg.disk = disk.path
+            self.cfg.root = core.DEFAULT_TARGET
+            return
 
     def choose_staging(self) -> None:
         """Pick disk-backed temporary storage for the downloaded image.
@@ -513,6 +582,7 @@ class Installer:
         constant.  A second disk lets the installer download and verify the
         image before the target is touched.
         """
+        self.cfg.staging_device = ""
         live = core.live_media_disks()
         candidates = [
             disk
@@ -536,39 +606,50 @@ class Installer:
                 "Download directly to the target - target is partitioned first",
             )
         )
-        choice = self.ui.menu(
-            "Temporary storage",
-            "Iceberg downloads the image to disk-backed temporary storage.\n"
-            "Using a second disk verifies the whole image before the target\n"
-            "disk is touched, and works on machines with 2 GB of RAM.\n\n"
-            "If you choose a disk here, everything on it will be erased.\n"
-            "The installation disk is never offered as temporary storage.\n\n"
-            "The direct option uses constant memory too, but partitions the\n"
-            "target before the download and cannot verify the image first.",
-            items,
-        )
-        if choice == "direct":
-            if not self.ui.yesno(
-                "Direct download",
-                "Without a temporary disk the target cannot be verified before\n"
-                "it is partitioned.  If the download fails, the target will\n"
-                "already have been changed.\n\n"
-                "Continue with the direct download?",
-                height=10,
-            ):
-                raise Cancelled()
-            self.cfg.staging_device = ""
-            return
-        if not self.ui.yesno(
-            "Erase temporary disk",
-            f"Use {choice} for temporary image storage?\n\n"
-            "Every partition and every file on that disk will be erased.\n"
-            "It is only used during this installation.",
-            height=10,
-        ):
-            self.cfg.staging_device = ""
-            return
-        self.cfg.staging_device = choice
+        while True:
+            # Return from this menu leaves the whole step (the step loop goes
+            # back to the disk screen); declining a confirmation only returns
+            # to this menu.
+            choice = self.ui.menu(
+                "Temporary storage",
+                "Iceberg downloads the image to disk-backed temporary storage.\n"
+                "Using a second disk verifies the whole image before the target\n"
+                "disk is touched, and works on machines with 2 GB of RAM.\n\n"
+                "If you choose a disk here, everything on it will be erased.\n"
+                "The installation disk is never offered as temporary storage.\n\n"
+                "The direct option uses constant memory too, but partitions the\n"
+                "target before the download and cannot verify the image first.",
+                items,
+            )
+            if choice == "direct":
+                try:
+                    confirmed = self.ui.yesno(
+                        "Direct download",
+                        "Without a temporary disk the target cannot be verified before\n"
+                        "it is partitioned.  If the download fails, the target will\n"
+                        "already have been changed.\n\n"
+                        "Continue with the direct download?",
+                        height=10,
+                    )
+                except Back:
+                    continue
+                if confirmed:
+                    self.cfg.staging_device = ""
+                    return
+                continue
+            try:
+                confirmed = self.ui.yesno(
+                    "Erase temporary disk",
+                    f"Use {choice} for temporary image storage?\n\n"
+                    "Every partition and every file on that disk will be erased.\n"
+                    "It is only used during this installation.",
+                    height=10,
+                )
+            except Back:
+                continue
+            if confirmed:
+                self.cfg.staging_device = choice
+                return
 
     def choose_edition(self) -> None:
         choice = self.ui.menu(
@@ -588,63 +669,99 @@ class Installer:
         self.cfg.filesystem = choice
 
     def choose_encryption(self) -> None:
-        enabled = self.ui.yesno(
-            "Disk encryption",
-            "Encrypt the root filesystem with LUKS2?\n\n"
-            "You will have to type a passphrase every time the system boots.\n"
-            "If the passphrase is lost, the data is unrecoverable.",
-        )
-        self.cfg.encrypt = enabled
-        if not enabled:
-            self.cfg.luks_passphrase = ""
-            return
         while True:
-            first = self.ui.passwordbox(
-                "Encryption passphrase",
-                "Enter the LUKS2 passphrase (at least 8 characters).\n"
-                "This passphrase is required at every boot.",
+            enabled = self.ui.yesno(
+                "Disk encryption",
+                "Encrypt the root filesystem with LUKS2?\n\n"
+                "You will have to type a passphrase every time the system boots.\n"
+                "If the passphrase is lost, the data is unrecoverable.",
             )
-            second = self.ui.passwordbox(
-                "Encryption passphrase", "Enter the same passphrase again."
-            )
-            try:
-                self.cfg.luks_passphrase = validate_passphrase(first, second)
+            self.cfg.encrypt = enabled
+            if not enabled:
+                self.cfg.luks_passphrase = ""
                 return
-            except ValueError as exc:
-                self.ui.msgbox("Encryption passphrase", str(exc))
+            while True:
+                try:
+                    first = self.ui.passwordbox(
+                        "Encryption passphrase",
+                        "Enter the LUKS2 passphrase (at least 8 characters).\n"
+                        "This passphrase is required at every boot.",
+                    )
+                except Back:
+                    break  # back to the encryption question
+                try:
+                    second = self.ui.passwordbox(
+                        "Encryption passphrase", "Enter the same passphrase again."
+                    )
+                except Back:
+                    continue  # back to the first passphrase
+                try:
+                    self.cfg.luks_passphrase = validate_passphrase(first, second)
+                    return
+                except ValueError as exc:
+                    self.ui.msgbox("Encryption passphrase", str(exc))
 
     def choose_user(self) -> None:
+        # Each Return goes back exactly one prompt: password confirmation to
+        # the password, password to the full name, full name to the username.
+        stage = "username"
         while True:
-            username = self.ui.inputbox(
-                "User account", "Username (lowercase letters, digits, _ or -):", "iceberg"
-            ).strip()
-            try:
-                self.cfg.username = core.validate_username(username)
-                break
-            except core.InstallError as exc:
-                self.ui.msgbox("User account", str(exc))
-        self.cfg.fullname = self.ui.inputbox(
-            "User account", "Full name (optional):", self.cfg.username
-        ).strip()
-        while True:
-            first = self.ui.passwordbox(
-                "User password", "Enter the password for this account (at least 8 characters)."
-            )
-            second = self.ui.passwordbox("User password", "Enter the same password again.")
-            try:
-                password = validate_user_password(first, second)
-                # Apply the installed system's policy now, not after the
-                # download and partitioning, so a rejected password costs
-                # nothing and the user can simply try again.
-                core.validate_account_password(self.cfg.username, password)
+            if stage == "username":
+                try:
+                    value = self.ui.inputbox(
+                        "User account",
+                        "Username (lowercase letters, digits, _ or -):",
+                        self.cfg.username or "iceberg",
+                    ).strip()
+                except Back:
+                    raise
+                try:
+                    self.cfg.username = core.validate_username(value)
+                except core.InstallError as exc:
+                    self.ui.msgbox("User account", str(exc))
+                    continue
+                stage = "fullname"
+            elif stage == "fullname":
+                try:
+                    self.cfg.fullname = self.ui.inputbox(
+                        "User account", "Full name (optional):", self.cfg.username
+                    ).strip()
+                except Back:
+                    stage = "username"
+                    continue
+                stage = "password"
+            else:
+                try:
+                    first = self.ui.passwordbox(
+                        "User password",
+                        "Enter the password for this account (at least 8 characters).",
+                    )
+                except Back:
+                    stage = "fullname"
+                    continue
+                try:
+                    second = self.ui.passwordbox(
+                        "User password", "Enter the same password again."
+                    )
+                except Back:
+                    continue  # back to the first password prompt
+                try:
+                    password = validate_user_password(first, second)
+                    # Apply the installed system's policy now, not after the
+                    # download and partitioning, so a rejected password costs
+                    # nothing and the user can simply try again.
+                    core.validate_account_password(self.cfg.username, password)
+                except (ValueError, core.InstallError) as exc:
+                    self.ui.msgbox("User password", str(exc))
+                    continue
                 self.cfg.password = password
                 return
-            except (ValueError, core.InstallError) as exc:
-                self.ui.msgbox("User password", str(exc))
 
     def choose_hostname(self) -> None:
         while True:
-            value = self.ui.inputbox("Hostname", "Computer name:", "iceberg").strip()
+            value = self.ui.inputbox(
+                "Hostname", "Computer name:", self.cfg.hostname or "iceberg"
+            ).strip()
             try:
                 self.cfg.hostname = core.validate_hostname(value)
                 return
@@ -653,14 +770,22 @@ class Installer:
 
     def choose_timezone(self) -> None:
         regions = load_timezones()
-        region = self.ui.menu(
-            "Timezone",
-            "Select a region.",
-            [(name, name) for name in regions],
-        )
-        zones = [(zone, zone.split("/", 1)[-1].replace("_", " ")) for zone in regions[region]]
-        zone = self.ui.menu("Timezone", f"Select a city in {region}.", zones)
-        self.cfg.timezone = zone
+        while True:
+            region = self.ui.menu(
+                "Timezone",
+                "Select a region.",
+                [(name, name) for name in regions],
+            )
+            zones = [
+                (zone, zone.split("/", 1)[-1].replace("_", " "))
+                for zone in regions[region]
+            ]
+            try:
+                zone = self.ui.menu("Timezone", f"Select a city in {region}.", zones)
+            except Back:
+                continue  # back to the region list
+            self.cfg.timezone = zone
+            return
 
     def choose_keyboard(self) -> None:
         maps = keymaps()
@@ -676,22 +801,39 @@ class Installer:
 
     def confirm(self) -> None:
         text = summary_text(self.cfg, self.disk_size)
+        # "No" and Return both mean the same thing here: go back and change
+        # something.  Only the explicit exit in the network menu cancels.
         if not self.ui.yesno("Confirm installation", text, height=18, width=74):
-            raise Cancelled()
+            raise Back()
 
     def run(self) -> None:
-        self.welcome()
-        self.network()
-        self.choose_disk()
-        self.choose_staging()
-        self.choose_edition()
-        self.choose_filesystem()
-        self.choose_encryption()
-        self.choose_user()
-        self.choose_hostname()
-        self.choose_timezone()
-        self.choose_keyboard()
-        self.confirm()
+        # A Return repeats the previous screen instead of ending the installer.
+        # Every step reads the configuration when it runs, so going back and
+        # forward again picks up whatever was changed in between.
+        steps = (
+            self.welcome,
+            self.network,
+            self.choose_disk,
+            self.choose_staging,
+            self.choose_edition,
+            self.choose_filesystem,
+            self.choose_encryption,
+            self.choose_user,
+            self.choose_hostname,
+            self.choose_timezone,
+            self.choose_keyboard,
+            self.confirm,
+        )
+        index = 0
+        while index < len(steps):
+            try:
+                steps[index]()
+            except Back:
+                if index == 0:
+                    raise Cancelled()
+                index -= 1
+                continue
+            index += 1
         self._install()
 
     def _install(self) -> None:
@@ -700,20 +842,16 @@ class Installer:
         saved_stdout = os.dup(1)
         saved_stderr = os.dup(2)
         gauge = self.ui.gauge(stderr=saved_stderr)
+        if gauge.stdin is None:
+            raise core.InstallError("The progress dialog could not be started.")
+        progress = GaugeProgress(gauge.stdin)
         logfile = open(LOG_PATH, "w", encoding="utf-8")
         try:
             os.dup2(logfile.fileno(), 1)
             os.dup2(logfile.fileno(), 2)
 
-            def progress(value: float) -> None:
-                if gauge.stdin and not gauge.stdin.closed:
-                    try:
-                        gauge.stdin.write(f"{max(0, min(100, int(value * 100)))}\n")
-                        gauge.stdin.flush()
-                    except (BrokenPipeError, ValueError):
-                        pass
-
-            core.install(self.cfg, progress=progress)
+            progress.start()
+            core.install(self.cfg, progress=progress.update)
         except BaseException as exc:  # reported to the user below
             error = exc
             # The dialog says the details are in the log; put the exception
@@ -722,9 +860,9 @@ class Installer:
         else:
             error = None
         finally:
+            progress.close()
             try:
-                if gauge.stdin and not gauge.stdin.closed:
-                    gauge.stdin.close()
+                gauge.stdin.close()
             except OSError:
                 pass
             gauge.wait()
@@ -756,7 +894,13 @@ class Installer:
             height=14,
         )
         if os.path.exists(LOG_PATH):
-            if self.ui.yesno("Installation failed", "View the installation log?"):
+            try:
+                view = self.ui.yesno(
+                    "Installation failed", "View the installation log?"
+                )
+            except Back:
+                return
+            if view:
                 self.ui.textbox("Installation log", LOG_PATH)
 
 
@@ -813,6 +957,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         installer.run()
     except Cancelled:
+        ui.msgbox("Installation cancelled", "No changes were made.")
+        return 130
+    except Back:
+        # Only reachable if the first screen is left; treat it as a cancel.
         ui.msgbox("Installation cancelled", "No changes were made.")
         return 130
     except core.InstallError as exc:
