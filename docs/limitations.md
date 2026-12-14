@@ -8,8 +8,10 @@ limitations are real and are not hidden behind marketing language.
 - **UEFI only by default.** Legacy BIOS requires `allow_bios: true` and is
   unsupported.
 - **x86_64 only.** There are no ARM, RISC-V or 32-bit images.
-- **Online installation.** The installer pulls the selected image from a
-  registry. There is no offline ISO with every desktop embedded.
+- **One image per offline ISO.** Offline ISOs are available for each edition,
+  but each one carries a single edition. The online ISO can install any of the
+  four editions but needs network access to the registry. The console offline
+  ISO is the only offline edition validated end-to-end so far.
 - **Secure Boot uses the Microsoft-trusted chain.** The ISO and installed system
   boot through the signed shim, GRUB and a Fedora-signed kernel, so Secure Boot
   can stay enabled. Firmware that does not trust the Microsoft third-party CA
@@ -54,12 +56,14 @@ limitations are real and are not hidden behind marketing language.
 - The live session is not persistent.
 - The live image is console-first: it runs the dialog installer on tty1 and does
   not start a graphical desktop, regardless of the edition being installed.
-- The installer downloads the selected image from the registry. The image is
-  not loaded into RAM: it is streamed to a disk-backed staging area or directly
-  into the target. Staged mode verifies the manifest and every layer before the
-  target is partitioned. Direct mode (no second disk) partitions the target
-  before the download and cannot verify the image first; the TUI warns before
-  using it.
+- The installer downloads the selected image from the registry, or installs the
+  image bundled in an offline ISO. The image is never loaded into RAM: it is
+  streamed to a disk-backed staging area or directly into the target, or read
+  from the ISO. Staged and offline modes verify the manifest and every layer
+  before the target is partitioned. Direct mode (no second disk) partitions the
+  target before the download and cannot verify the image first; the TUI warns
+  before using it. An offline ISO contains one edition; it does not provide
+  updates after installation.
 - If temporary storage is too small, the installer refuses to start and the
   target is not modified. If the target fills during the import, the installer
   reports it explicitly; the target needs room for the deployment and the
@@ -79,7 +83,6 @@ limitations are real and are not hidden behind marketing language.
 
 - Secure Boot key enrollment for firmware that does not trust the Microsoft
   third-party CA.
-- Offline/local installation media containing the target images.
 - Snapper or similar `/var` snapshot integration.
 - A graphical first-boot setup wizard.
 - Automated image signing and SBOM publication.

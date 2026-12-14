@@ -63,6 +63,22 @@ image, verifies that they (and the kernel) carry Authenticode signatures, builds
 the El Torito EFI image, and writes a hybrid UEFI ISO with xorriso. It verifies
 the ISO volume label and the EFI boot image contents before reporting success.
 
+An offline ISO bundles one installable image as a containers/image `dir:` tree
+under `/usr/share/iceberg/offline-image`, with metadata in
+`/usr/share/iceberg/offline-image.json`. The layers are recompressed to zstd
+while exporting, and the build checks that every blob exists with the size the
+manifest declares. Build one edition at a time:
+
+```sh
+just iso-offline-console
+just iso-offline-lxqt
+just iso-offline-gnome
+just iso-offline-kde
+```
+
+The ISO build itself needs no network once the local desktop image exists. The
+offline payload roughly doubles the ISO size.
+
 ## QEMU tests
 
 The QEMU harness needs `/dev/kvm`, OVMF firmware and the live ISO.
@@ -79,6 +95,9 @@ DESKTOP=console REGISTRY=localhost:5000 MEMORY=2048 tests/qemu/install-test.sh
 
 # Direct mode (no staging disk)
 DESKTOP=console REGISTRY=localhost:5000 MEMORY=2048 STAGING=0 tests/qemu/install-test.sh
+
+# Offline ISO with networking disabled for the install
+ISO=output/iceberg-1.0-console-offline.iso tests/qemu/offline-test.sh
 
 # Real switch/update and rollback across two image builds
 DESKTOP=lxqt tests/qemu/update-test.sh
@@ -124,6 +143,15 @@ registry, installs the first, switches to the second with `bootc switch`,
 reboots, checks the build id, rolls back, reboots again, and checks that the
 original build is active.
 
+`offline-test.sh` runs `install-test.sh` with `NET=none`, which removes the
+guest's network device entirely, and installs the console edition from an
+offline ISO. It proves that the install did not reach a registry: the bundled
+image is verified in place and passed to `bootc install to-filesystem` as a
+`dir:` source. The post-install boot still uses the harness's normal network
+setup to log in and run the boot checks. The console offline ISO is the tested
+offline path; the larger GNOME, KDE and LXQt offline ISOs use the same build and
+install mechanism but are not part of the recorded QEMU results.
+
 The update test requires a local registry reachable from the guest at
 `10.0.2.2:5000`. It is not run automatically on hosts without KVM.
 
@@ -166,6 +194,7 @@ passing unless the command actually completed successfully.
 | 2026-12-10 | Static validation | `/usr/bin/python3 tests/validate.py` | pass (15 checks) |
 | 2026-12-11 | Installer unit tests | `python3 -m unittest discover -s tests` | pass (87 tests) |
 | 2026-12-13 | Installer unit tests | `python3 -m unittest discover -s tests` | pass (103 tests; adds gauge-protocol, progress wiring, step-return and confirm-back tests) |
+| 2026-12-14 | Installer unit tests (offline) | `python3 -m unittest discover -s tests` | pass (114 tests; adds bundled-image detection, edition/cosign rejection and offline TUI skips with an explicit exit) |
 | 2026-12-13 | Gauge protocol and EOF | `dialog --gauge` in a pty with commands on stdin | pass; stage message and percentage drawn, gauge exited 0 when stdin closed |
 | 2026-12-13 | Return button label | `dialog --cancel-label Return --menu ...` in a pty | pass; "Return" drawn instead of "Cancel" |
 | 2026-12-13 | Password policy at entry | scripted `choose_user` driving the real wrapper and `pwscore` | pass; `iceberg-1234` rejected with "contains the user name", strong password accepted on retry |
@@ -176,6 +205,9 @@ passing unless the command actually completed successfully.
 | 2026-12-13 | Live ISO rebuild (progress/Return) | `podman build --target live --build-arg BUILD_ID=f41dd1d --build-arg REVISION=f41dd1d ... && scripts/build-live-iso.sh` | pass (1.6 G, label `ICEBERG-LIVE`, sha256 `236cc849dce42022c4aa6777dd8f50224036ae13939bd04671137a57f2154eb7`); embedded installer files match the repository |
 | 2026-12-13 | QEMU TUI auto-start | `ISO=output/iceberg-1.0.iso TIMEOUT=600 tests/qemu/tui-test.sh` | pass; TUI installer started on tty1 |
 | 2026-12-13 | QEMU console staged, 2 GB (progress/Return ISO) | `PYTHON=/usr/bin/python3 DESKTOP=console REGISTRY=localhost:5000 MEMORY=2048 tests/qemu/install-test.sh` | pass; progress messages from 2% to 100% with download bytes; `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`; peak `AnonPages` 252 MiB, min `MemAvailable` 1295 MiB |
+| 2026-12-14 | Offline console ISO build | `podman build --target live --build-arg BUILD_ID=offline-dev --build-arg REVISION=34c4244 ... && IMAGE=localhost/iceberg-live:45 OFFLINE_DESKTOP=console OUT=output/iceberg-1.0-console-offline.iso scripts/build-live-iso.sh` | pass (3038820352 bytes, label `ICEBERG-LIVE`, sha256 `d90f6c81840ea3d3ac4e781a2a5694c73b39ec29126d4d8d97a8c065965e493f`); embedded installer files match the repository |
+| 2026-12-14 | QEMU offline console, no network | `ISO=output/iceberg-1.0-console-offline.iso PYTHON=/usr/bin/python3 MEMORY=2048 tests/qemu/offline-test.sh` | pass on ISO sha256 `d90f6c...e493f`; guest had no network device (`-net none`); bundled image verified 8%→40% and install progressed 2%→100%; `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`; peak `AnonPages` 293 MiB, min `MemAvailable` 1234 MiB |
+| 2026-12-14 | QEMU TUI auto-start (offline ISO) | `ISO=output/iceberg-1.0-console-offline.iso TIMEOUT=600 tests/qemu/tui-test.sh` | pass; TUI installer started automatically on tty1 |
 | 2026-12-10 | QEMU console staged, 2 GB | `PYTHON=/usr/bin/python3 DESKTOP=console REGISTRY=localhost:5000 MEMORY=2048 tests/qemu/install-test.sh` | pass; installer peak RSS 27.2 MiB, largest child 223.6 MiB, peak `AnonPages` 278 MiB, min `MemAvailable` 1293 MiB; `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK` |
 | 2026-12-10 | QEMU console direct, 2 GB | `... MEMORY=2048 STAGING=0 tests/qemu/install-test.sh` | pass; installer peak RSS 27.1 MiB, largest child 187.3 MiB, peak `AnonPages` 247 MiB, min `MemAvailable` 1336 MiB; same boot markers |
 | 2026-12-10 | QEMU LXQt staged, 2 GB | `... DESKTOP=lxqt MEMORY=2048 tests/qemu/install-test.sh` | pass; installer peak RSS 27.2 MiB, largest child 349.8 MiB, peak `AnonPages` 404 MiB, min `MemAvailable` 1152 MiB; `ICEBERG-WALLPAPER-OK` plus the same markers |

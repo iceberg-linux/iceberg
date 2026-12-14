@@ -12,20 +12,23 @@
   target and never holds the whole image in RAM. The live session itself is
   console-only. Measured installer memory figures for each tested edition are
   in [testing.md](testing.md).
-- Wired or wireless network access. The installer downloads the selected image
-  from `ghcr.io` during installation. Iceberg images are public: no GitHub
-  account or token is required.
+- Network access when using the online ISO. The installer downloads the
+  selected image from `ghcr.io` during installation. Iceberg images are public:
+  no GitHub account or token is required. The offline ISO contains one edition
+  and needs no network access at all; see [Offline ISO](#offline-iso).
 - A target disk whose contents may be erased. The installer validates that the
   target does not already contain an operating system, but partitioning is
   destructive.
 
-The live session is not persistent. In the recommended workflow the target is
-not written until the image has been downloaded and verified. A second disk (or
-an existing writable filesystem on another disk) can be selected as temporary
-storage in the TUI; it is erased and used only for the download. Without one,
-the installer offers a direct mode that partitions the target before the
-download, so a failed download can leave an incomplete partition table. The TUI
-warns before using that mode.
+The live session is not persistent. In the recommended online workflow the
+target is not written until the image has been downloaded and verified. A second
+disk (or an existing writable filesystem on another disk) can be selected as
+temporary storage in the TUI; it is erased and used only for the download.
+Without one, the installer offers a direct mode that partitions the target before
+the download, so a failed download can leave an incomplete partition table. The
+TUI warns before using that mode. An offline ISO skips both the download and the
+temporary-storage step: its image is already on the medium and is verified
+before the target is partitioned.
 
 ## Creating the USB stick
 
@@ -39,6 +42,39 @@ sudo dd if=output/iceberg-1.0.iso of=/dev/sdX bs=4M status=progress oflag=sync
 Fedora Media Writer and other raw-image writers also work. The ISO is a hybrid
 UEFI image; boot the firmware in UEFI mode and select the USB device. Secure
 Boot may remain enabled.
+
+## Offline ISO
+
+The offline ISOs are named `iceberg-1.0-<edition>-offline.iso` and contain the
+live installer plus the complete image for one edition. They are larger than the
+online ISO because they carry the installation image. An offline ISO installs
+with no network connection:
+
+- The installer detects the bundled containers/image `dir:` tree, reads its
+  metadata and verifies the manifest digest and every layer before the target is
+  partitioned. A damaged ISO is rejected; nothing is written to the target.
+- The network, temporary-storage and edition steps are skipped. A short offline
+  confirmation replaces the network step and still offers an explicit exit. The
+  bundled edition is fixed, so an `iceberg-install` configuration that requests
+  a different edition is refused instead of silently installing the wrong image.
+- The installed system records the normal `ghcr.io` reference as its target
+  image, so later updates still come from the registry when a network is
+  available. The offline ISO itself is not an update source.
+- Cosign verification needs the registry and is rejected for offline installs.
+
+Build the console, LXQt, GNOME or KDE offline ISO with the matching recipe:
+
+```sh
+just iso-offline-console   # output/iceberg-1.0-console-offline.iso
+just iso-offline-lxqt
+just iso-offline-gnome
+just iso-offline-kde
+```
+
+The underlying options are `OFFLINE_DESKTOP=<edition>` and optionally
+`OFFLINE_IMAGE=<local image>` on `scripts/build-live-iso.sh`. Only the console
+offline ISO has been exercised end-to-end so far; the desktop recipes build the
+same payload and produce correspondingly larger ISOs.
 
 ## Guided installation (TUI)
 
@@ -54,7 +90,8 @@ starts.
    the installer.
 2. **Network** — verifies that `ghcr.io:443` is reachable. If it is not, the
    installer can bring up an Ethernet or Wi-Fi interface through NetworkManager
-   and then retry.
+   and then retry. This step is skipped on an offline ISO, which instead shows a
+   short offline confirmation with an explicit exit.
 3. **Disk** — lists whole disks with size and model. Mounted disks and the
    live medium are shown as in use and are rejected. The selected disk is
    erased.
@@ -62,9 +99,11 @@ starts.
    downloaded image. A second disk lets the installer download and verify the
    complete image before the target is touched. The target disk and the live
    medium are never offered. If no second disk is available, the direct option
-   partitions the target before downloading; the TUI warns explicitly.
+   partitions the target before downloading; the TUI warns explicitly. This
+   step is skipped on an offline ISO.
 5. **Edition** — GNOME, KDE Plasma, LXQt or Console. This selects the image to
-   install, not a package set to merge.
+   install, not a package set to merge. On an offline ISO the bundled edition is
+   used and this step is skipped.
 6. **Filesystem** — Btrfs (recommended) or ext4.
 7. **Encryption** — optionally enables LUKS2 on the root partition. The
    passphrase must be entered twice and be at least eight characters long.
@@ -75,7 +114,8 @@ starts.
    installed deployment.
 10. **Summary** — shows every choice, the target disk and the temporary storage,
     followed by a second confirmation that all data on the target disk will be
-    destroyed.
+    destroyed. With an offline ISO the summary marks the image as bundled and
+    the temporary storage as not needed.
 11. **Install** — the installer reads the image metadata, checks that the
     temporary storage is large enough, downloads the image with `skopeo` and
     verifies the manifest digest and every layer. A progress screen stays
@@ -87,7 +127,9 @@ starts.
     create the user, configure crypttab and the `rd.luks.name` kernel argument
     when encryption is enabled, and finalize the deployment. The image's
     generic initramfs already provides the LUKS unlock, so no initramfs rebuild
-    is needed. The temporary image is removed when the install finishes.
+    is needed. The temporary image is removed when the install finishes. On an
+    offline ISO the bundled image is verified in place and used directly; no
+    download or temporary image is created.
 12. **Finish** — remove the installation medium and reboot.
 
 If a step fails, the installer shows the error, writes the full log to
@@ -198,6 +240,10 @@ streams the image into it. `verify_key` optionally points at a cosign public
 key; the live image must also contain `cosign` for this check. The command
 validates the platform, disk, target and available temporary space before it
 writes anything. `--dry-run` performs validation only.
+
+On an offline ISO the bundled image is used instead: `desktop` must match the
+edition on the medium, `verify_key` is refused, staging options are ignored and
+the pre-partition verification runs against the local payload.
 
 Do not put the password in a world-readable file. The CLI reads it from the
 JSON, writes it to a `0600` file in a private temporary directory, and the

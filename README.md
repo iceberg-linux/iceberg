@@ -64,7 +64,9 @@ just build          # all variants + live installer image
 just build-gnome    # one variant
 just lint           # bootc container lint on every image
 just test           # static validation + installer unit tests
-just iso            # output/iceberg-1.0.iso
+just iso            # output/iceberg-1.0.iso (online installer)
+just iso-offline-console  # offline ISO with the console image embedded
+just iso-offline-lxqt     # offline ISO with the LXQt image embedded
 ```
 
 Without `just`:
@@ -93,6 +95,13 @@ scripts/build-live-iso.sh
 3. The installer downloads and verifies the selected image, partitions the
    disk, and runs `bootc install to-filesystem` plus `bootc install finalize`
    directly on the live host. Reboot when it finishes.
+
+An offline ISO (`iceberg-1.0-<edition>-offline.iso`) contains the selected
+edition and installs without any network access. It skips the download,
+temporary-storage and edition steps, verifies the bundled image and every layer
+before partitioning, and still records the normal `ghcr.io` reference for later
+updates. Each offline ISO carries one edition; the online ISO can install any
+edition but needs network access.
 
 UEFI is required by default. Legacy BIOS is available only by explicitly
 setting `"allow_bios": true` in an `iceberg-install` JSON configuration; it is

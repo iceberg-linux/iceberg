@@ -94,18 +94,20 @@ The installer:
    RAM-backed live store.
 2. Reads the manifest digest and compressed layer sizes, with an
    anonymous-access preflight for ghcr.io, and rejects an image that cannot fit
-   in the available staging space.
-3. In staged mode, downloads the image with `skopeo copy ... dir:` to a
-   disk-backed staging area and re-hashes the manifest and every blob before
-   the target is touched. Without staging storage it records direct mode and
-   warns that verification cannot happen first.
+   in the available staging space. When the live medium contains an offline
+   image, it verifies that local payload instead and no registry is contacted.
+3. In staged or offline mode, verifies the manifest and every blob before the
+   target is touched. Staged mode first downloads the image with
+   `skopeo copy ... dir:` to disk-backed staging. Without staging storage it
+   records direct mode and warns that verification cannot happen first.
 4. Partitions the disk (GPT ESP + /boot + root), optionally creates and opens a
    LUKS2 container, formats the filesystems and mounts them.
 5. Prepares the Btrfs subvolumes and fstab, then binds a directory on the
    target (or the staging disk) over `/var/tmp` while bootc imports the image,
    because containers/image stages large blobs there.
 6. Runs `bootc install to-filesystem --source-imgref` directly on the live
-   host, pointing at the staged `dir:` copy or at the registry in direct mode.
+   host, pointing at the staged or bundled `dir:` copy or at the registry in
+   direct mode.
 7. Mounts the new deployment through `bootc install mount`, writes hostname,
    timezone, locale, keyboard, user and password, writes crypttab and adds
    `rd.luks.name` when LUKS is enabled, then calls `bootc install finalize`.
