@@ -349,9 +349,13 @@ class Dialog:
         # The installer redirects fd 1/2 to the log file while it runs, so the
         # progress dialog must draw on the saved terminal descriptor instead of
         # inheriting the redirected one.
+        #
+        # dialog only draws its interface on stderr when --stdout is in effect.
+        # Without it the gauge is written to stdout, which is discarded here,
+        # so the screen stays blank for the whole installation.
         return subprocess.Popen(
             [
-                "dialog", "--backtitle", self.backtitle,
+                "dialog", "--stdout", "--backtitle", self.backtitle,
                 "--title", "Installing Iceberg Linux",
                 "--gauge", "Preparing the installation...", "10", "70", "0",
             ],

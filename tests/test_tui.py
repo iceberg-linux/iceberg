@@ -273,6 +273,21 @@ class ChooseUserTests(unittest.TestCase):
         self.assertEqual(installer.cfg.password, "S3cure-Pass")
 
 
+class DialogTests(unittest.TestCase):
+    def test_gauge_draws_on_the_saved_terminal(self):
+        # dialog only paints on stderr when --stdout is in effect.  Without
+        # it the gauge goes to stdout, which is discarded during the install,
+        # leaving the user with a blank screen while the disk is written.
+        ui = tui.Dialog()
+        with mock.patch.object(tui.subprocess, "Popen") as popen:
+            popen.return_value = mock.Mock(stdin=mock.Mock())
+            ui.gauge(stderr=7)
+        cmd = popen.call_args.args[0]
+        self.assertIn("--stdout", cmd)
+        self.assertEqual(popen.call_args.kwargs["stdout"], tui.subprocess.DEVNULL)
+        self.assertEqual(popen.call_args.kwargs["stderr"], 7)
+
+
 class GaugeProgressTests(unittest.TestCase):
     def test_update_uses_the_gauge_prompt_protocol(self):
         stream = io.StringIO()
