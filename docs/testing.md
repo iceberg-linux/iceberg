@@ -208,6 +208,9 @@ passing unless the command actually completed successfully.
 | 2026-12-14 | Offline console ISO build | `podman build --target live --build-arg BUILD_ID=offline-dev --build-arg REVISION=34c4244 ... && IMAGE=localhost/iceberg-live:45 OFFLINE_DESKTOP=console OUT=output/iceberg-1.0-console-offline.iso scripts/build-live-iso.sh` | pass (3038820352 bytes, label `ICEBERG-LIVE`, sha256 `d90f6c81840ea3d3ac4e781a2a5694c73b39ec29126d4d8d97a8c065965e493f`); embedded installer files match the repository |
 | 2026-12-14 | QEMU offline console, no network | `ISO=output/iceberg-1.0-console-offline.iso PYTHON=/usr/bin/python3 MEMORY=2048 tests/qemu/offline-test.sh` | pass on ISO sha256 `d90f6c...e493f`; guest had no network device (`-net none`); bundled image verified 8%→40% and install progressed 2%→100%; `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`; peak `AnonPages` 293 MiB, min `MemAvailable` 1234 MiB |
 | 2026-12-14 | QEMU TUI auto-start (offline ISO) | `ISO=output/iceberg-1.0-console-offline.iso TIMEOUT=600 tests/qemu/tui-test.sh` | pass; TUI installer started automatically on tty1 |
+| 2026-12-14 | Live ISO build and release upload (CI) | GitHub Actions `Live ISO` run `49274910030` on commit `3dc5ac6` | pass; built the ISO, verified its label and EFI boot image, and attached `iceberg-1.0.iso` (1649514496 bytes, label `ICEBERG-LIVE`, sha256 `e1e6e930ce142ff7080402a07a76cf362bc7d7dc7f5881fe0ca2665eb24beea8`) plus its checksum to release `v1.0` |
+| 2026-12-14 | QEMU console staged, 2 GB (published ISO) | `ISO=output/ci-release/iceberg-1.0.iso DESKTOP=console REGISTRY=localhost:5000 MEMORY=2048 PYTHON=/usr/bin/python3 tests/qemu/install-test.sh` | pass; the downloaded release asset matched its checksum and its embedded installer, TUI and autotest files matched commit `3dc5ac6`; progress 2%→100% with download bytes; `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`; peak `AnonPages` 276 MiB, min `MemAvailable` 1240 MiB |
+| 2026-12-14 | QEMU TUI auto-start (published ISO) | `ISO=output/ci-release/iceberg-1.0.iso TIMEOUT=600 tests/qemu/tui-test.sh` | pass; TUI installer started automatically on tty1 |
 | 2026-12-10 | QEMU console staged, 2 GB | `PYTHON=/usr/bin/python3 DESKTOP=console REGISTRY=localhost:5000 MEMORY=2048 tests/qemu/install-test.sh` | pass; installer peak RSS 27.2 MiB, largest child 223.6 MiB, peak `AnonPages` 278 MiB, min `MemAvailable` 1293 MiB; `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK` |
 | 2026-12-10 | QEMU console direct, 2 GB | `... MEMORY=2048 STAGING=0 tests/qemu/install-test.sh` | pass; installer peak RSS 27.1 MiB, largest child 187.3 MiB, peak `AnonPages` 247 MiB, min `MemAvailable` 1336 MiB; same boot markers |
 | 2026-12-10 | QEMU LXQt staged, 2 GB | `... DESKTOP=lxqt MEMORY=2048 tests/qemu/install-test.sh` | pass; installer peak RSS 27.2 MiB, largest child 349.8 MiB, peak `AnonPages` 404 MiB, min `MemAvailable` 1152 MiB; `ICEBERG-WALLPAPER-OK` plus the same markers |
@@ -248,6 +251,15 @@ test, and a staged console 2 GiB QEMU install produced progress messages from
 `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK` and
 `ICEBERG-BOOT-LABEL-OK`. That install peaked at 252 MiB `AnonPages` and left at
 least 1295 MiB `MemAvailable`.
+
+The ISO attached to release `v1.0` was built by GitHub Actions from commit
+`3dc5ac6` as sha256
+`e1e6e930ce142ff7080402a07a76cf362bc7d7dc7f5881fe0ca2665eb24beea8`. The
+downloaded asset matched the release digest, and its embedded installer, TUI
+and autotest files match the repository at that commit. It passed the TUI
+auto-start check and a staged console 2 GiB install with boot verification;
+that install peaked at 276 MiB `AnonPages` and left at least 1240 MiB
+`MemAvailable`.
 
 Observed live-installer memory in these runs: the Python installer peaked at
 about 27 MiB RSS; the largest child process (skopeo or bootc) peaked between

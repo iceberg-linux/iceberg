@@ -76,6 +76,11 @@ The underlying options are `OFFLINE_DESKTOP=<edition>` and optionally
 offline ISO has been exercised end-to-end so far; the desktop recipes build the
 same payload and produce correspondingly larger ISOs.
 
+The console offline ISO is about 3 GB. That exceeds GitHub's 2 GiB limit for a
+single release asset, so the `v1.0` release does not attach an offline ISO; its
+`iceberg-1.0.iso` is the online installer. Build an offline ISO from source
+with the recipes above.
+
 ## Guided installation (TUI)
 
 The live image boots to a text console on tty1 and starts `iceberg-tui`
