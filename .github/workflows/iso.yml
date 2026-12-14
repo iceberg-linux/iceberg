@@ -4,6 +4,15 @@ on:
   push:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing release tag to attach the ISO to (empty = artifact only)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
 
 jobs:
   iso:
@@ -41,3 +50,17 @@ jobs:
             output/iceberg-1.0.iso
             output/iceberg-1.0.iso.sha256
           retention-days: 14
+
+      # The local uplink drops long uploads, so a manually dispatched run can
+      # attach the exact ISO it built and tested to an existing release.
+      - name: Attach ISO to release
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" \
+            output/iceberg-1.0.iso \
+            output/iceberg-1.0.iso.sha256 \
+            --clobber
