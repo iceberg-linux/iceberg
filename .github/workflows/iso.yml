@@ -46,7 +46,9 @@ jobs:
         run: OUT=output/iceberg-1.0.iso scripts/build-live-iso.sh
 
       - name: Checksum
-        run: sha256sum output/iceberg-1.0.iso | tee output/iceberg-1.0.iso.sha256
+        run: |
+          cd output
+          sha256sum iceberg-1.0.iso | tee iceberg-1.0.iso.sha256
 
       - uses: actions/upload-artifact@v4
         with:
