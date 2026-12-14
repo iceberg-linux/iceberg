@@ -125,13 +125,19 @@ make_seed_image "$SEED" "$CONFIG"
 
 say "installing $DESKTOP from $IMAGE over UEFI (timeout ${TIMEOUT:-1800}s)"
 say "iso $ISO sha256 $(sha256sum "$ISO" | awk '{print $1}')"
+if [ "${NET:-user}" = "none" ]; then
+    NET_ARGS=(-net none)
+    say "networking disabled for this install"
+else
+    NET_ARGS=(-netdev user,id=net0 -device virtio-net-pci,netdev=net0)
+fi
 set +e
 run_qemu_serial_file "$INSTALL_LOG" "${TIMEOUT:-1800}" \
     -drive "file=$DISK,if=virtio,format=qcow2" \
     -drive "file=$SEED,if=virtio,format=raw,readonly=on" \
     "${SCRATCH_ARGS[@]}" \
     -cdrom "$ISO" \
-    -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+    "${NET_ARGS[@]}" \
     -boot order=d
 rc=$?
 set -e
@@ -140,6 +146,16 @@ if ! grep -q "ICEBERG-AUTOTEST: OK: installation finished" "$INSTALL_LOG"; then
     echo "--- installer serial log (tail) ---" >&2
     tail -n 80 "$INSTALL_LOG" >&2 || true
     die "installation did not finish successfully (qemu exit $rc)"
+fi
+
+if [ "${NET:-user}" = "none" ]; then
+    grep -q "Using the bundled console image" "$INSTALL_LOG" \
+        || die "the offline installer did not use the bundled image"
+    grep -q "Bundled image verified" "$INSTALL_LOG" \
+        || die "the offline installer did not verify the bundled image"
+    if grep -q "Downloading ghcr.io" "$INSTALL_LOG"; then
+        die "the offline installer tried to download an image"
+    fi
 fi
 
 say "installation finished; booting the installed system"

@@ -1,8 +1,7 @@
 [Unit]
 Description=Iceberg Linux text installer
 Documentation=https://github.com/iceberg-linux/iceberg
-After=network-online.target iceberg-autotest.service
-Wants=network-online.target
+After=iceberg-autotest.service
 Before=getty@tty1.service
 Conflicts=getty@tty1.service
 ConditionPathExists=!/run/iceberg-autotest

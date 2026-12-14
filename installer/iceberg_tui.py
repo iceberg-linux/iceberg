@@ -236,18 +236,25 @@ def network_reachable(host: str = "ghcr.io", port: int = 443, timeout: float = 4
         return False
 
 
-def summary_text(cfg: core.InstallConfig, size: int | None = None) -> str:
+def summary_text(
+    cfg: core.InstallConfig,
+    size: int | None = None,
+    offline: core.OfflineImage | None = None,
+) -> str:
     fs = cfg.filesystem
     encryption = "LUKS2 (passphrase required at boot)" if cfg.encrypt else "none"
     disk = cfg.disk
     if size:
         disk = f"{disk}  ({human_size(size)})"
-    if cfg.staging_device:
+    if offline is not None:
+        staging = "not needed (image is on this ISO)"
+    elif cfg.staging_device:
         staging = f"{cfg.staging_device} (WILL BE ERASED)"
     elif cfg.staging_dir:
         staging = f"{cfg.staging_dir} (temporary files only)"
     else:
         staging = "direct to target (partitioned before download)"
+    image = f"{cfg.image} (bundled offline)" if offline is not None else cfg.image
     lines = [
         "Review the installation settings.",
         "",
@@ -256,7 +263,7 @@ def summary_text(cfg: core.InstallConfig, size: int | None = None) -> str:
         f"  Encryption  : {encryption}",
         f"  Temporary   : {staging}",
         f"  Edition     : {cfg.desktop}",
-        f"  Image       : {cfg.image}",
+        f"  Image       : {image}",
         f"  Hostname    : {cfg.hostname}",
         f"  User        : {cfg.username} ({cfg.fullname or cfg.username})",
         f"  Timezone    : {cfg.timezone}",
@@ -405,24 +412,54 @@ class GaugeProgress:
 class Installer:
     def __init__(self, ui: Dialog) -> None:
         self.ui = ui
-        self.cfg = core.InstallConfig(root="", image=core.DEFAULT_IMAGES["gnome"])
+        self.offline = core.offline_image()
+        if self.offline is not None:
+            self.cfg = core.InstallConfig(
+                root="", image=self.offline.image, desktop=self.offline.desktop
+            )
+        else:
+            self.cfg = core.InstallConfig(root="", image=core.DEFAULT_IMAGES["gnome"])
         self.disk_size: int | None = None
 
     # -- steps -------------------------------------------------------------
     def welcome(self) -> None:
+        offline_note = (
+            "\nThis ISO contains the installation image.  No network\n"
+            "connection is needed and nothing will be downloaded.\n"
+            if self.offline is not None
+            else ""
+        )
         self.ui.msgbox(
             "Welcome",
             "Welcome to Iceberg Linux.\n\n"
             "This installer runs in a text console, works on low-resolution\n"
             "displays and needs no graphical desktop.\n\n"
+            f"{offline_note}"
             "Use the arrow keys and Enter to navigate.  The Return button (or\n"
             "Escape) goes back one step.  The installation only starts after\n"
             "a final confirmation.",
         )
 
     def network(self) -> None:
-        if network_reachable():
+        if self.offline is not None:
+            # There is no network step, but the installer still needs a way to
+            # leave before anything is written.  Return goes back to welcome;
+            # only the explicit Exit item cancels.
+            choice = self.ui.menu(
+                "Offline installation",
+                "This ISO already contains the Iceberg image for\n"
+                f"{self.offline.desktop}.  No network connection is needed.\n\n"
+                "Continue with the installation?",
+                [("continue", "Continue with the installation"),
+                 ("exit", "Exit the installer")],
+            )
+            if choice == "exit":
+                raise Cancelled()
             return
+        for _ in range(3):
+            if network_reachable():
+                return
+            time.sleep(2)
         while True:
             # Return goes back to the welcome screen; only the explicit Exit
             # item leaves the installer.
@@ -580,8 +617,12 @@ class Installer:
         This is optional: without it the installer streams the image directly
         into the target after partitioning, which also keeps memory use
         constant.  A second disk lets the installer download and verify the
-        image before the target is touched.
+        image before the target is touched.  An offline ISO already contains a
+        verified image and needs neither a download nor staging space.
         """
+        if self.offline is not None:
+            self.cfg.staging_device = ""
+            return
         self.cfg.staging_device = ""
         live = core.live_media_disks()
         candidates = [
@@ -652,6 +693,12 @@ class Installer:
                 return
 
     def choose_edition(self) -> None:
+        if self.offline is not None:
+            # The ISO contains one edition; asking the user to choose another
+            # would only produce an install that cannot work offline.
+            self.cfg.desktop = self.offline.desktop
+            self.cfg.image = self.offline.image
+            return
         choice = self.ui.menu(
             "Edition",
             "Choose the Iceberg edition to install.",
@@ -800,7 +847,7 @@ class Installer:
             self.cfg.keyboard_variant = ""
 
     def confirm(self) -> None:
-        text = summary_text(self.cfg, self.disk_size)
+        text = summary_text(self.cfg, self.disk_size, self.offline)
         # "No" and Return both mean the same thing here: go back and change
         # something.  Only the explicit exit in the network menu cancels.
         if not self.ui.yesno("Confirm installation", text, height=18, width=74):
@@ -953,7 +1000,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     ui = Dialog()
-    installer = Installer(ui)
+    try:
+        installer = Installer(ui)
+    except core.InstallError as exc:
+        ui.msgbox("Installer error", str(exc))
+        return 1
     try:
         installer.run()
     except Cancelled:

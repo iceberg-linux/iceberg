@@ -73,13 +73,19 @@ insecure = true
 EOF
 fi
 
-# Wait for the network (QEMU user networking provides DHCP quickly).
-for _ in $(seq 1 60); do
-    if ping -c1 -W1 10.0.2.2 >/dev/null 2>&1 || ip route >/dev/null 2>&1; then
-        break
-    fi
-    sleep 1
-done
+# Wait for the network (QEMU user networking provides DHCP quickly) unless the
+# ISO already contains the image.  Offline tests run with -net none and must
+# not spend a minute waiting for a link that is intentionally absent.
+if [ -f /usr/share/iceberg/offline-image/manifest.json ]; then
+    say "offline image present; skipping network wait"
+else
+    for _ in $(seq 1 60); do
+        if ping -c1 -W1 10.0.2.2 >/dev/null 2>&1 || ip route >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+fi
 
 # Optional scratch disk for disk-backed image staging.  The installer never
 # pulls the whole image into the RAM-backed live overlay: when this disk is

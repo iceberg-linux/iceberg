@@ -14,6 +14,8 @@
 #   IMAGE   container image (default localhost/iceberg-live:45)
 #   OUT     output ISO path (default output/iceberg-1.0.iso)
 #   LABEL   ISO volume label (default ICEBERG-LIVE)
+#   OFFLINE_DESKTOP  bundle this edition in the ISO (gnome|kde|lxqt|console)
+#   OFFLINE_IMAGE    local container image to bundle (default matches desktop)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -21,6 +23,12 @@ cd "$(dirname "$0")/.."
 IMAGE="${IMAGE:-localhost/iceberg-live:45}"
 OUT="${OUT:-output/iceberg-1.0.iso}"
 LABEL="${LABEL:-ICEBERG-LIVE}"
+OFFLINE_DESKTOP="${OFFLINE_DESKTOP:-}"
+OFFLINE_IMAGE="${OFFLINE_IMAGE:-}"
+
+if [ -n "$OFFLINE_DESKTOP" ] && [ "$OUT" = "output/iceberg-1.0.iso" ]; then
+    OUT="output/iceberg-1.0-${OFFLINE_DESKTOP}-offline.iso"
+fi
 
 for tool in podman mksquashfs xorriso mformat mcopy mmd isoinfo; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -74,6 +82,96 @@ for file in "$kernel" "$initrd"; do
     fi
 done
 echo "==> kernel $kver"
+
+if [ -n "$OFFLINE_DESKTOP" ]; then
+    case "$OFFLINE_DESKTOP" in
+        gnome)   default_offline_image="localhost/iceberg:45" ;;
+        kde)     default_offline_image="localhost/iceberg-kde:45" ;;
+        lxqt)    default_offline_image="localhost/iceberg-lxqt:45" ;;
+        console) default_offline_image="localhost/iceberg-console:45" ;;
+        *)
+            echo "build-live-iso: unknown OFFLINE_DESKTOP: $OFFLINE_DESKTOP" >&2
+            exit 1
+            ;;
+    esac
+    offline_image="${OFFLINE_IMAGE:-$default_offline_image}"
+    if ! command -v skopeo >/dev/null 2>&1; then
+        echo "build-live-iso: skopeo is required for an offline ISO" >&2
+        exit 1
+    fi
+    if ! podman image exists "$offline_image"; then
+        echo "build-live-iso: image $offline_image not found." >&2
+        echo "Build it first, for example: podman build --target $OFFLINE_DESKTOP -t $offline_image ." >&2
+        exit 1
+    fi
+
+    tag="${offline_image##*:}"
+    [ "$tag" = "$offline_image" ] && tag=45
+    case "$OFFLINE_DESKTOP" in
+        gnome)   target_ref="ghcr.io/iceberg-linux/iceberg:$tag" ;;
+        kde)     target_ref="ghcr.io/iceberg-linux/iceberg-kde:$tag" ;;
+        lxqt)    target_ref="ghcr.io/iceberg-linux/iceberg-lxqt:$tag" ;;
+        console) target_ref="ghcr.io/iceberg-linux/iceberg-console:$tag" ;;
+    esac
+
+    echo "==> exporting $offline_image for offline installation"
+    offline_tree="$work/offline-image"
+    rm -rf "$offline_tree"
+    skopeo copy --dest-compress --dest-compress-format zstd \
+        --dest-compress-level 3 \
+        "containers-storage:$offline_image" "dir:$offline_tree"
+
+    metadata="$work/offline-image.json"
+    python3 - "$offline_tree" "$OFFLINE_DESKTOP" "$target_ref" "$metadata" <<'PY'
+import hashlib
+import json
+import os
+import sys
+
+tree, desktop, target, output = sys.argv[1:]
+manifest_path = os.path.join(tree, "manifest.json")
+with open(manifest_path, "rb") as handle:
+    raw = handle.read()
+manifest = json.loads(raw)
+layers = manifest.get("layers") or []
+if not layers:
+    sys.exit("offline image manifest has no layers")
+for layer in layers:
+    digest = layer.get("digest", "")
+    name = digest.split(":", 1)[-1]
+    path = os.path.join(tree, name)
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        sys.exit(f"offline image is missing blob {digest}")
+    if size != int(layer.get("size", -1)):
+        sys.exit(f"offline blob {digest} has size {size}, expected {layer['size']}")
+with open(output, "w", encoding="utf-8") as handle:
+    json.dump(
+        {
+            "desktop": desktop,
+            "image": target,
+            "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+            "compressed_bytes": sum(int(layer["size"]) for layer in layers),
+        },
+        handle,
+        indent=2,
+    )
+    handle.write("\n")
+PY
+
+    # The live root is read-only at runtime, so the payload is simply a
+    # directory in the squashfs.  podman unshare gives the files root ownership
+    # inside the live image.
+    podman unshare install -d -m 0755 "$rootfs/usr/share/iceberg"
+    podman unshare rm -rf "$rootfs/usr/share/iceberg/offline-image"
+    podman unshare cp -r "$offline_tree" \
+        "$rootfs/usr/share/iceberg/offline-image"
+    podman unshare cp "$metadata" \
+        "$rootfs/usr/share/iceberg/offline-image.json"
+    rm -rf "$offline_tree" "$metadata"
+    echo "==> bundled $OFFLINE_DESKTOP image ($target_ref)"
+fi
 
 echo "==> creating squashfs"
 podman unshare mksquashfs "$rootfs" "$iso/LiveOS/squashfs.img" \

@@ -5,6 +5,7 @@ Run with: python3 -m unittest discover -s tests -v
 """
 
 import hashlib
+import json
 import os
 import stat
 import subprocess
@@ -257,6 +258,18 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("--boot-mount-spec UUID=boot-uuid", text)
         self.assertIn("rootflags=subvol=@root", text)
         self.assertIn("console=ttyS0,115200", text)
+
+    def test_bootc_args_skip_fetch_check(self):
+        cfg = ii.InstallConfig(
+            root="/mnt/target",
+            image="example.invalid/iceberg:45",
+            username="test",
+            password="secret123",
+            skip_fetch_check=True,
+        )
+        root = ii.Mount("/", "/dev/vda3", "root-uuid", "btrfs", "rw")
+        args = ii._bootc_install_args(cfg, root, None, True)
+        self.assertIn("--skip-fetch-check", args)
 
     def test_bootc_args_luks(self):
         cfg = ii.InstallConfig(
@@ -1022,6 +1035,77 @@ class LuksPassphraseTests(unittest.TestCase):
                 os.unlink(path)
 
 
+class OfflineImageTests(unittest.TestCase):
+    def _payload(self, root, *, desktop="console", digest=None):
+        path = os.path.join(root, "offline-image")
+        os.makedirs(path)
+        layer = b"offline layer data"
+        name = hashlib.sha256(layer).hexdigest()
+        with open(os.path.join(path, name), "wb") as handle:
+            handle.write(layer)
+        manifest = json.dumps(
+            {
+                "schemaVersion": 2,
+                "layers": [
+                    {
+                        "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd",
+                        "digest": f"sha256:{name}",
+                        "size": len(layer),
+                    }
+                ],
+            }
+        ).encode()
+        with open(os.path.join(path, "manifest.json"), "wb") as handle:
+            handle.write(manifest)
+        actual = f"sha256:{hashlib.sha256(manifest).hexdigest()}"
+        metadata = {
+            "desktop": desktop,
+            "image": ii.DEFAULT_IMAGES[desktop],
+            "digest": digest or actual,
+            "compressed_bytes": len(layer),
+        }
+        with open(os.path.join(root, "offline-image.json"), "w", encoding="utf-8") as handle:
+            json.dump(metadata, handle)
+        return path, actual
+
+    def test_detects_and_describes_a_bundled_image(self):
+        with tempfile.TemporaryDirectory() as root:
+            path, digest = self._payload(root)
+            with mock.patch.dict(os.environ, {ii.OFFLINE_IMAGE_ENV: path}):
+                image = ii.offline_image()
+        self.assertIsNotNone(image)
+        self.assertEqual(image.path, path)
+        self.assertEqual(image.desktop, "console")
+        self.assertEqual(image.digest, digest)
+        self.assertEqual(image.image, ii.DEFAULT_IMAGES["console"])
+        self.assertGreater(image.compressed_bytes, 0)
+
+    def test_missing_metadata_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            path, _digest = self._payload(root)
+            os.unlink(os.path.join(root, "offline-image.json"))
+            with mock.patch.dict(os.environ, {ii.OFFLINE_IMAGE_ENV: path}):
+                with self.assertRaises(ii.InstallError) as caught:
+                    ii.offline_image()
+        self.assertIn("metadata", str(caught.exception))
+
+    def test_digest_mismatch_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            path, _digest = self._payload(root, digest="sha256:" + "0" * 64)
+            with mock.patch.dict(os.environ, {ii.OFFLINE_IMAGE_ENV: path}):
+                with self.assertRaises(ii.InstallError) as caught:
+                    ii.offline_image()
+        self.assertIn("does not match its metadata", str(caught.exception))
+
+    def test_no_payload_returns_none(self):
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.dict(
+                os.environ,
+                {ii.OFFLINE_IMAGE_ENV: os.path.join(root, "missing")},
+            ):
+                self.assertIsNone(ii.offline_image())
+
+
 class InstallFlowTests(unittest.TestCase):
     def _cfg(self, **kwargs):
         return ii.InstallConfig(
@@ -1125,6 +1209,86 @@ class InstallFlowTests(unittest.TestCase):
                 patcher.stop()
         stage.assert_not_called()
         partition.assert_called_once()
+
+    def test_offline_image_is_verified_before_partitioning_without_staging(self):
+        offline = ii.OfflineImage(
+            path="/media/offline-image",
+            desktop="console",
+            image=ii.DEFAULT_IMAGES["console"],
+            digest="sha256:" + "b" * 64,
+            compressed_bytes=1024,
+        )
+        calls: list[str] = []
+        verify = mock.Mock(side_effect=lambda _path, _digest: calls.append("verify"))
+
+        def partition(_cfg):
+            calls.append("partition")
+            raise RuntimeError("stop")
+
+        partition = mock.Mock(side_effect=partition)
+        inspect = mock.Mock()
+        staging = mock.Mock()
+        stage = mock.Mock()
+        patches = [
+            mock.patch.object(ii, "_check_platform"),
+            mock.patch.object(ii, "validate_account_password"),
+            mock.patch.object(ii, "_hash_account_password", return_value=""),
+            mock.patch.object(ii, "validate_install_disk"),
+            mock.patch.object(ii, "cleanup_stale_image_staging"),
+            mock.patch.object(ii, "_acquire_install_lock", return_value=mock.Mock()),
+            mock.patch.object(ii, "offline_image", return_value=offline),
+            mock.patch.object(ii, "verify_staged_image", verify),
+            mock.patch.object(ii, "inspect_image", inspect),
+            mock.patch.object(ii, "prepare_image_staging", staging),
+            mock.patch.object(ii, "stage_image", stage),
+            mock.patch.object(ii, "partition_disk", partition),
+        ]
+        for patcher in patches:
+            patcher.start()
+        cfg = self._cfg(desktop="console")
+        try:
+            with self.assertRaises(RuntimeError):
+                ii.install(cfg)
+        finally:
+            for patcher in reversed(patches):
+                patcher.stop()
+        self.assertEqual(calls, ["verify", "partition"])
+        verify.assert_called_once_with(offline.path, offline.digest)
+        inspect.assert_not_called()
+        staging.assert_not_called()
+        stage.assert_not_called()
+        self.assertEqual(cfg.image, offline.image)
+        self.assertTrue(cfg.skip_fetch_check)
+
+    def test_offline_iso_rejects_a_different_edition(self):
+        offline = ii.OfflineImage(
+            path="/media/offline-image",
+            desktop="console",
+            image=ii.DEFAULT_IMAGES["console"],
+            digest="sha256:" + "b" * 64,
+            compressed_bytes=1024,
+        )
+        verify = mock.Mock()
+        patches = [
+            mock.patch.object(ii, "_check_platform"),
+            mock.patch.object(ii, "validate_account_password"),
+            mock.patch.object(ii, "_hash_account_password", return_value=""),
+            mock.patch.object(ii, "validate_install_disk"),
+            mock.patch.object(ii, "cleanup_stale_image_staging"),
+            mock.patch.object(ii, "_acquire_install_lock", return_value=mock.Mock()),
+            mock.patch.object(ii, "offline_image", return_value=offline),
+            mock.patch.object(ii, "verify_staged_image", verify),
+        ]
+        for patcher in patches:
+            patcher.start()
+        try:
+            with self.assertRaises(ii.InstallError) as caught:
+                ii.install(self._cfg(desktop="gnome"))
+        finally:
+            for patcher in reversed(patches):
+                patcher.stop()
+        self.assertIn("contains the console edition", str(caught.exception))
+        verify.assert_not_called()
 
 
 class SafetyCheckTests(unittest.TestCase):

@@ -80,6 +80,22 @@ unit:
 iso: build-live
     IMAGE={{image_live}} OUT=output/iceberg-1.0.iso scripts/build-live-iso.sh
 
+# Offline ISOs embed one edition, so no network is needed at install time.
+iso-offline-console: build-live build-console
+    OFFLINE_DESKTOP=console OUT=output/iceberg-1.0-console-offline.iso scripts/build-live-iso.sh
+
+# Offline ISO with the LXQt image embedded.
+iso-offline-lxqt: build-live build-lxqt
+    OFFLINE_DESKTOP=lxqt OUT=output/iceberg-1.0-lxqt-offline.iso scripts/build-live-iso.sh
+
+# Offline ISO with the GNOME image embedded.
+iso-offline-gnome: build-live build-gnome
+    OFFLINE_DESKTOP=gnome OUT=output/iceberg-1.0-gnome-offline.iso scripts/build-live-iso.sh
+
+# Offline ISO with the KDE Plasma image embedded.
+iso-offline-kde: build-live build-kde
+    OFFLINE_DESKTOP=kde OUT=output/iceberg-1.0-kde-offline.iso scripts/build-live-iso.sh
+
 # Boot the live ISO in QEMU with UEFI firmware and a scratch disk.
 run-live: iso
     tests/qemu/run-live.sh

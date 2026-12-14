@@ -87,6 +87,26 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("kde", text)
         self.assertIn("ALL DATA", text)
 
+    def test_offline_summary_says_the_image_is_bundled(self):
+        cfg = ii.InstallConfig(
+            root="/mnt/target",
+            image=ii.DEFAULT_IMAGES["console"],
+            desktop="console",
+            disk="/dev/vda",
+            username="test",
+        )
+        offline = ii.OfflineImage(
+            "/media/offline-image",
+            "console",
+            ii.DEFAULT_IMAGES["console"],
+            "sha256:" + "a" * 64,
+            1024,
+        )
+        text = tui.summary_text(cfg, 40 * 1024**3, offline)
+        self.assertIn("bundled offline", text)
+        self.assertIn("not needed", text)
+        self.assertNotIn("direct to target", text)
+
 
 class ValidationTests(unittest.TestCase):
     def test_passphrase(self):
@@ -316,6 +336,53 @@ class InstallProgressTests(unittest.TestCase):
         )
         self.assertTrue(gauge.waited)
         self.assertIn("Installation complete", ui.msgbox.call_args[0][0])
+
+
+class OfflineInstallerTests(unittest.TestCase):
+    def _offline(self) -> ii.OfflineImage:
+        return ii.OfflineImage(
+            "/media/offline-image",
+            "console",
+            ii.DEFAULT_IMAGES["console"],
+            "sha256:" + "a" * 64,
+            1024,
+        )
+
+    def test_offline_installer_skips_network_edition_and_staging(self):
+        with mock.patch.object(
+            tui.core, "offline_image", return_value=self._offline()
+        ):
+            ui = ScriptedDialog([(0, "continue")])
+            installer = tui.Installer(ui)
+        self.assertEqual(installer.cfg.desktop, "console")
+        self.assertEqual(installer.cfg.image, ii.DEFAULT_IMAGES["console"])
+        with mock.patch.object(tui, "network_reachable") as reachable:
+            installer.network()
+            reachable.assert_not_called()
+        self.assertTrue(any("Offline installation" in call for call in ui.calls))
+        installer.choose_edition()
+        installer.choose_staging()
+        self.assertEqual(installer.cfg.staging_device, "")
+        self.assertEqual(len(ui.calls), 1)
+
+    def test_offline_installer_can_exit_explicitly(self):
+        with mock.patch.object(
+            tui.core, "offline_image", return_value=self._offline()
+        ):
+            installer = tui.Installer(ScriptedDialog([(0, "exit")]))
+        with self.assertRaises(tui.Cancelled):
+            installer.network()
+
+    def test_offline_welcome_says_no_network_is_needed(self):
+        with mock.patch.object(
+            tui.core, "offline_image", return_value=self._offline()
+        ):
+            ui = ScriptedDialog([(0, "")])
+            installer = tui.Installer(ui)
+        installer.welcome()
+        text = " ".join(ui.calls[0])
+        self.assertIn("No network", text)
+        self.assertIn("nothing will be downloaded", text)
 
 
 class ConfirmTests(unittest.TestCase):

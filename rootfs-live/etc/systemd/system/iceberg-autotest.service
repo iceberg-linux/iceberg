@@ -1,7 +1,8 @@
 [Unit]
 Description=Iceberg automated installation test
-After=network-online.target
-Wants=network-online.target
+# The script waits for networking itself only when a test volume is present.
+# The installer must start promptly on an offline ISO, so do not gate either
+# unit on network-online.target.
 # The script exits immediately when no ICBAUTOTEST volume is present, so
 # this unit is safe on every live boot.  It runs before the interactive
 # installer; the seed volume check in both units prevents them racing.

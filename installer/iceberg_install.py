@@ -75,6 +75,12 @@ VAR_TMP_BIND_DIRNAME = ".iceberg-var-tmp"
 # formatted and mounted here; a user-supplied staging directory is used in
 # place.  The mount point is dedicated to this installer.
 IMAGE_STAGING_MOUNT = "/run/iceberg/image-staging"
+# Offline ISOs carry one OCI image in the live root as a containers/image
+# ``dir:`` tree.  The metadata says which edition it is and which registry
+# reference the installed system should use for future updates.
+OFFLINE_IMAGE_DIR = "/usr/share/iceberg/offline-image"
+OFFLINE_IMAGE_METADATA = "/usr/share/iceberg/offline-image.json"
+OFFLINE_IMAGE_ENV = "ICEBERG_OFFLINE_IMAGE"
 # Minimum size offered for a staging disk.  Iceberg images are up to ~3 GB
 # compressed, plus manifest and filesystem overhead.
 STAGING_MIN_BYTES = 8 * 1024**3
@@ -112,6 +118,22 @@ class ImageInfo:
     @property
     def staging_bytes(self) -> int:
         return int(self.compressed_bytes * STAGING_HEADROOM) + STAGING_EXTRA_BYTES
+
+
+@dataclass(frozen=True)
+class OfflineImage:
+    """A complete image bundled in the live ISO.
+
+    ``path`` is a containers/image directory tree, ``desktop`` is the edition
+    it contains and ``image`` is the registry reference written to the target
+    so that future updates still come from the normal registry.
+    """
+
+    path: str
+    desktop: str
+    image: str
+    digest: str
+    compressed_bytes: int
 
 
 @dataclass
@@ -746,6 +768,75 @@ def inspect_image(image: str, verify_key: str = "") -> ImageInfo:
     return info
 
 
+def offline_image() -> OfflineImage | None:
+    """Return the image bundled in this live ISO, if there is one.
+
+    The payload is a containers/image ``dir:`` tree, so it can be verified and
+    installed without a registry.  Metadata next to the directory records the
+    edition and the registry reference that future updates should use.
+    """
+    path = os.environ.get(OFFLINE_IMAGE_ENV) or OFFLINE_IMAGE_DIR
+    if not os.path.isdir(path):
+        return None
+
+    metadata_path = os.path.join(
+        os.path.dirname(path.rstrip("/")),
+        os.path.basename(OFFLINE_IMAGE_METADATA),
+    )
+    try:
+        with open(metadata_path, encoding="utf-8") as handle:
+            metadata = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise InstallError(
+            f"The offline image metadata is missing or unreadable: {exc}"
+        ) from exc
+    if not isinstance(metadata, dict):
+        raise InstallError("The offline image metadata is malformed.")
+
+    desktop = metadata.get("desktop")
+    if not desktop:
+        raise InstallError("The offline image metadata does not name an edition.")
+    desktop = normalize_desktop(desktop, DEFAULT_IMAGES)
+    image = str(metadata.get("image") or DEFAULT_IMAGES[desktop])
+
+    manifest_path = os.path.join(path, "manifest.json")
+    try:
+        with open(manifest_path, "rb") as handle:
+            manifest_bytes = handle.read()
+    except OSError as exc:
+        raise InstallError(
+            f"The offline image has no readable manifest: {exc}"
+        ) from exc
+    try:
+        manifest = json.loads(manifest_bytes)
+        layers = manifest["layers"]
+        sizes = [int(layer["size"]) for layer in layers]
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise InstallError(
+            "The offline image manifest is malformed; the ISO is damaged."
+        ) from exc
+    if not sizes:
+        raise InstallError("The offline image contains no layers.")
+
+    digest = f"sha256:{hashlib.sha256(manifest_bytes).hexdigest()}"
+    expected = str(metadata.get("digest") or "")
+    if expected and expected != digest:
+        raise InstallError(
+            "The offline image does not match its metadata.\n\n"
+            f"  expected: {expected}\n"
+            f"  actual:   {digest}\n\n"
+            "The ISO is damaged; do not install from it."
+        )
+
+    return OfflineImage(
+        path=path,
+        desktop=desktop,
+        image=image,
+        digest=digest,
+        compressed_bytes=sum(sizes),
+    )
+
+
 def _verify_signature(image: str, key: str) -> None:
     """Verify a cosign signature before anything is written to disk.
 
@@ -893,11 +984,11 @@ def verify_staged_image(image_dir: str, expected_digest: str) -> None:
             manifest_digest = hashlib.sha256(handle.read()).hexdigest()
     except OSError as exc:
         raise InstallError(
-            f"The downloaded image has no readable manifest: {exc}"
+            f"The image has no readable manifest: {exc}"
         ) from exc
     if f"sha256:{manifest_digest}" != expected_digest:
         raise InstallError(
-            "The downloaded manifest failed its checksum.\n\n"
+            "The image manifest failed its checksum.\n\n"
             f"  expected: {expected_digest}\n"
             f"  actual:   sha256:{manifest_digest}"
         )
@@ -919,20 +1010,20 @@ def verify_staged_image(image_dir: str, expected_digest: str) -> None:
                     digest.update(view[:count])
         except OSError as exc:
             raise InstallError(
-                f"Could not read the downloaded blob {name}: {exc}"
+                f"Could not read the image blob {name}: {exc}"
             ) from exc
         if digest.hexdigest() != name:
             raise InstallError(
-                "A downloaded image layer failed its checksum.\n\n"
+                "An image layer failed its checksum.\n\n"
                 f"  blob:     {name}\n"
                 f"  actual:   {digest.hexdigest()}\n\n"
-                "The download is corrupted.  Nothing has been written to the "
+                "The image is corrupted.  Nothing has been written to the "
                 "installation disk."
             )
         verified += 1
     if verified == 0:
         raise InstallError(
-            "The downloaded image contains no layers; refusing to install it."
+            "The image contains no layers; refusing to install it."
         )
     log(f"Verified the manifest and {verified} image layers")
 
@@ -1716,26 +1807,68 @@ def install(
     lock = _acquire_install_lock()
     image_area: StagingArea | None = None
     try:
-        # Metadata only: digest and compressed layer sizes.  This is a few
-        # kilobytes and lets us reject an image that cannot fit in staging
-        # before writing anything.
-        info = inspect_image(cfg.image, cfg.verify_key)
-        progress(0.08, "Image inspected; preparing temporary storage")
-
-        image_area = prepare_image_staging(cfg, info)
-        if image_area is not None:
-            # containers/image stages blobs in /var/tmp.  Point that at the
-            # staging disk while downloading, so even the per-blob scratch is
-            # disk-backed.
-            bind = _bind_var_tmp(image_area.path)
-            try:
-                stage_image(info, image_area, progress)
-            finally:
-                _unbind_var_tmp(bind)
-            source_ref = f"dir:{image_area.image_dir}"
-        else:
+        offline = offline_image()
+        if offline is not None:
+            # An offline ISO holds one edition.  Installing a different one
+            # would write the bundled image while labelling it as another
+            # edition, so refuse instead of silently substituting it.
+            if offline.desktop != cfg.desktop:
+                raise InstallError(
+                    f"This offline ISO contains the {offline.desktop} edition, "
+                    f"but the configuration requests {cfg.desktop}.\n\n"
+                    "Choose the bundled edition, or use the online ISO to "
+                    "install a different one."
+                )
+            if cfg.verify_key:
+                raise InstallError(
+                    "Cosign verification requires the registry, so it cannot "
+                    "be used with an offline image."
+                )
+            # The image is read-only media and is verified below before the
+            # target is partitioned.  No staging disk or download is needed.
+            # The target reference comes from the ISO metadata even if the
+            # configuration names something else: it is only metadata for
+            # future updates, and bootc must not try to fetch it during an
+            # offline install.
+            if cfg.image != offline.image:
+                log(
+                    f"Bundled image target reference is {offline.image} "
+                    f"(configuration named {cfg.image})"
+                )
+                cfg.image = offline.image
+            info = ImageInfo(
+                image=cfg.image,
+                source=f"dir:{offline.path}",
+                digest=offline.digest,
+                compressed_bytes=offline.compressed_bytes,
+            )
+            log(f"Using the bundled {offline.desktop} image at {offline.path}")
+            progress(0.08, "Verifying the bundled installation image")
+            verify_staged_image(offline.path, offline.digest)
+            progress(0.40, "Bundled image verified")
             source_ref = info.source
-        progress(0.40, "Image downloaded and verified")
+            cfg.skip_fetch_check = True
+        else:
+            # Metadata only: digest and compressed layer sizes.  This is a few
+            # kilobytes and lets us reject an image that cannot fit in staging
+            # before writing anything.
+            info = inspect_image(cfg.image, cfg.verify_key)
+            progress(0.08, "Image inspected; preparing temporary storage")
+
+            image_area = prepare_image_staging(cfg, info)
+            if image_area is not None:
+                # containers/image stages blobs in /var/tmp.  Point that at
+                # the staging disk while downloading, so even the per-blob
+                # scratch is disk-backed.
+                bind = _bind_var_tmp(image_area.path)
+                try:
+                    stage_image(info, image_area, progress)
+                finally:
+                    _unbind_var_tmp(bind)
+                source_ref = f"dir:{image_area.image_dir}"
+            else:
+                source_ref = info.source
+            progress(0.40, "Image downloaded and verified")
 
         partitions: PartitionResult | None = None
         if cfg.disk:
