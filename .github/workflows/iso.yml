@@ -22,6 +22,11 @@ jobs:
 
       - name: Install build tools
         run: |
+          # The runner image ships a Microsoft apt repository that
+          # intermittently returns 403 and makes apt-get update fail.  It is
+          # unrelated to the ISO tools.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
+            \( -iname '*microsoft*' -o -iname '*azure*' \) -delete
           sudo apt-get update
           sudo apt-get install -y \
             podman squashfs-tools xorriso mtools genisoimage
