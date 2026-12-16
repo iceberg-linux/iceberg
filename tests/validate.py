@@ -367,6 +367,45 @@ def check_systemd_units() -> None:
             fail(f"{path.relative_to(ROOT)} has no ExecStart")
 
 
+def check_service_defaults() -> None:
+    """Services that would update, reboot or report usage must stay masked."""
+    finalize = read(ROOT / "build_files/finalize.sh")
+    for unit in (
+        "bootc-fetch-apply-updates.timer",
+        "bootc-fetch-apply-updates.service",
+        "rpm-ostree-countme.timer",
+        "rpm-ostree-countme.service",
+    ):
+        if f"mask_if_present {unit}" not in finalize:
+            fail(f"finalize.sh does not mask {unit}")
+    if 'if [ "$state" != "masked" ]' not in finalize:
+        fail("finalize.sh does not verify that masked units are really masked")
+    if "install -d -m 0755 /usr/local/sbin" not in finalize:
+        fail("finalize.sh does not pre-create /usr/local/sbin")
+    if "does not enable automatic updates" not in read(ROOT / "docs/updates.md"):
+        fail("docs/updates.md no longer states that automatic updates are opt-in")
+    if "rpm-ostree-countme" not in read(ROOT / "docs/privacy.md"):
+        fail("docs/privacy.md does not mention that countme is masked")
+
+    irqbalance = ROOT / "rootfs/etc/systemd/system/irqbalance.service.d/10-vm.conf"
+    if not irqbalance.exists():
+        fail("the irqbalance VM drop-in is missing")
+    elif "ConditionVirtualization=!vm" not in read(irqbalance):
+        fail("the irqbalance drop-in does not skip virtual machines")
+
+    # udev only shadows a packaged rule when the override in /etc has the same
+    # file name; udftools ships 80-pktsetup.rules in Fedora 45.
+    pktcdvd = ROOT / "rootfs/etc/udev/rules.d/80-pktsetup.rules"
+    if not pktcdvd.exists():
+        fail("the pktcdvd udev override is missing")
+    else:
+        text = read(pktcdvd)
+        if 'ID_CDROM_MEDIA_DVD_RAM}!="1"' not in text:
+            fail("the pktcdvd rule does not skip non-rewritable media")
+        if 'LABEL="pktsetup_end"' not in text:
+            fail("the pktcdvd rule is truncated")
+
+
 def main() -> int:
     checks = [
         check_placeholders,
@@ -384,6 +423,7 @@ def main() -> int:
         check_secure_boot,
         check_live_storage,
         check_systemd_units,
+        check_service_defaults,
     ]
     for check in checks:
         check()

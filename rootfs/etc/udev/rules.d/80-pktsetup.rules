@@ -1,0 +1,45 @@
+# Iceberg override of udftools' /usr/lib/udev/rules.d/80-pktsetup.rules.
+#
+# The packaged rule tries to remove a packet-writing mapping for every
+# non-rewritable optical disc.  On an ordinary data CD/DVD (including the live
+# ISO) no mapping exists, so `pktsetup -d` exits 1 and udev logs a failure on
+# every boot.  Skip the removal for media that can never have a mapping, while
+# still cleaning up when writable media or the drive is removed.
+
+# Skip non-optical drives
+SUBSYSTEM!="block", GOTO="pktsetup_end"
+ENV{ID_CDROM}!="1", GOTO="pktsetup_end"
+
+# Remove packet writing mapping when optical drive was removed or when media was removed or eject was requested.
+# A drive that first appears without media cannot have a mapping, so do not try to remove one.
+ACTION=="remove", GOTO="pktsetup_remove"
+ACTION=="change", ENV{ID_CDROM_MEDIA}!="?*", GOTO="pktsetup_remove"
+ENV{DISK_EJECT_REQUEST}=="1", GOTO="pktsetup_remove"
+ACTION=="add", ENV{ID_CDROM_MEDIA}!="?*", GOTO="pktsetup_end"
+
+# A present disc that is not CD-RW/DVD+RW/DVD-RW/DVD-RAM never had a mapping.
+ENV{ID_CDROM_MEDIA}=="1", ENV{ID_CDROM_MEDIA_CD_RW}!="1", ENV{ID_CDROM_MEDIA_DVD_PLUS_RW}!="1", ENV{ID_CDROM_MEDIA_DVD_RW}!="1", ENV{ID_CDROM_MEDIA_DVD_RAM}!="1", GOTO="pktsetup_end"
+
+# Kernel pktcdvd.ko driver supports write operations only for CD-RW, DVD+RW, DVD-RW and DVD-RAM
+ENV{ID_CDROM_MEDIA_CD_RW}=="1", GOTO="pktsetup_check"
+ENV{ID_CDROM_MEDIA_DVD_PLUS_RW}=="1", GOTO="pktsetup_check"
+ENV{ID_CDROM_MEDIA_DVD_RW}=="1", GOTO="pktsetup_check"
+ENV{ID_CDROM_MEDIA_DVD_RAM}=="1", GOTO="pktsetup_check"
+
+# Remove packet writing mapping for other unsupported media types
+GOTO="pktsetup_remove"
+
+LABEL="pktsetup_check"
+PROGRAM="/usr/sbin/pktcdvd-check -q $devnode", GOTO="pktsetup_add"
+# Remove packet writing mapping for media which does not pass pktcdvd check
+GOTO="pktsetup_remove"
+
+LABEL="pktsetup_add"
+RUN+="/usr/sbin/pktsetup -i $major:$minor"
+GOTO="pktsetup_end"
+
+LABEL="pktsetup_remove"
+RUN+="/usr/sbin/pktsetup -i -d $major:$minor"
+GOTO="pktsetup_end"
+
+LABEL="pktsetup_end"

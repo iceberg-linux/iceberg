@@ -76,9 +76,11 @@ deployment remains available for rollback.
 
 ## Automatic updates
 
-Iceberg does not enable automatic updates by default. To check for updates
-daily and stage them without rebooting, create a systemd timer that runs
-`bootc upgrade` (without `--apply`):
+Iceberg does not enable automatic updates by default. The Fedora bootc timer
+(`bootc-fetch-apply-updates.timer`) is masked in every image because it runs
+`bootc upgrade --apply`, which can reboot the machine unattended. To check for
+updates daily and stage them without rebooting, create a systemd timer that
+runs `bootc upgrade` (without `--apply`):
 
 ```ini
 # /etc/systemd/system/iceberg-update-check.service

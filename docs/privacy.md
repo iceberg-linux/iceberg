@@ -6,7 +6,8 @@ Iceberg is designed to work without an account, telemetry or a vendor cloud.
 
 Nothing. Iceberg does not ship a telemetry agent, analytics daemon or
 usage-reporting service. There is no first-party server that receives data from
-installed systems.
+installed systems. The Fedora `rpm-ostree-countme` timer is masked in every
+image, so no usage count is sent to Fedora or anyone else.
 
 ## Network connections
 

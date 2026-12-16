@@ -33,3 +33,41 @@ rm -rf /var/tmp/* 2>/dev/null || true
 systemctl mask kmsconvt@tty1.service 2>/dev/null || true
 systemctl disable kmsconvt@tty1.service 2>/dev/null || true
 systemctl enable getty@tty1.service
+
+# --- automatic updates and usage reporting ---------------------------------
+# Fedora's bootc base enables a timer that runs `bootc upgrade --apply`.  That
+# can install an update and reboot the machine without the user asking for it,
+# which contradicts docs/updates.md and is dangerous on a workstation.  Mask
+# both the timer and its one-shot service so updates only happen through
+# `iceberg-update` or a timer the administrator creates.
+#
+# The rpm-ostree countme timer reports usage data to Fedora.  docs/privacy.md
+# promises that Iceberg does not ship an enabled usage-reporting service, so
+# mask it as well.
+mask_if_present() {
+    unit="$1"
+    if [ ! -e "/usr/lib/systemd/system/${unit}" ] \
+        && [ ! -e "/etc/systemd/system/${unit}" ] \
+        && [ ! -L "/etc/systemd/system/${unit}" ]; then
+        return 0
+    fi
+    # Disable first so a stale *.wants link cannot survive in the image, then
+    # mask so a package preset cannot silently re-enable it on a later boot.
+    systemctl disable "$unit" >/dev/null 2>&1 || true
+    systemctl mask "$unit" >/dev/null 2>&1 || true
+    state="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+    if [ "$state" != "masked" ]; then
+        echo "finalize: ${unit} is ${state:-not masked}, expected masked" >&2
+        exit 1
+    fi
+}
+
+mask_if_present bootc-fetch-apply-updates.timer
+mask_if_present bootc-fetch-apply-updates.service
+mask_if_present rpm-ostree-countme.timer
+mask_if_present rpm-ostree-countme.service
+
+# The base image's tmpfiles rule creates /usr/local/sbin at boot, but /usr is
+# read-only on the deployed system.  Pre-create it so every boot does not log
+# a failed tmpfiles job.
+install -d -m 0755 /usr/local/sbin

@@ -122,6 +122,27 @@ def main() -> int:
             "ICEBERG-STATUS-OK",
         )
         sudo(
+            "for u in bootc-fetch-apply-updates.timer "
+            "bootc-fetch-apply-updates.service "
+            "rpm-ostree-countme.timer rpm-ostree-countme.service; do "
+            'state=$(systemctl is-enabled "$u" 2>/dev/null || true); '
+            '[ "$state" = masked ] || { echo "$u is $state"; exit 1; }; '
+            "done; "
+            "systemctl is-active --quiet bootc-fetch-apply-updates.timer && exit 1; "
+            "systemctl is-active --quiet rpm-ostree-countme.timer && exit 1; "
+            "systemctl is-active --quiet irqbalance && exit 1; "
+            "test -d /usr/local/sbin && "
+            "test -f /etc/udev/rules.d/80-pktsetup.rules && "
+            "test ! -e /etc/udev/rules.d/60-pktcdvd.rules && "
+            # The sudo audit record echoes this command line, so exclude it
+            # before matching or the pattern would match itself.
+            "! journalctl -b --no-pager 2>/dev/null | grep -v 'sudo\\[' | "
+            "grep -q 'pktsetup .*failed' && "
+            'test -z "$(systemctl list-units --state=failed --no-legend)" && '
+            "echo ICEBERG-SERVICES-OK",
+            "ICEBERG-SERVICES-OK",
+        )
+        sudo(
             "id -nG test | grep -qw wheel && echo ICEBERG-WHEEL-OK",
             "ICEBERG-WHEEL-OK",
         )

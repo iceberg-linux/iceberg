@@ -24,7 +24,10 @@ Checks:
 - the Flathub remote descriptor is complete,
 - no references to the obsolete graphical installer remain,
 - the live image is console-first and installs the TUI service on tty1,
-- the ISO build uses the signed shim/GRUB chain and verifies PE signatures.
+- the ISO build uses the signed shim/GRUB chain and verifies PE signatures,
+- automatic updates and usage reporting stay masked, `/usr/local/sbin` is
+  pre-created, irqbalance skips virtual machines and the pktcdvd udev override
+  is present.
 
 ## Installer unit tests
 
@@ -50,6 +53,56 @@ just lint
 Each variant must pass `bootc container lint`. The live image is linted too,
 even though it is not installable, because it must still be a valid bootc
 container.
+
+## Service audit
+
+The enabled units of all four variants were inventoried, and every enabled
+unit's `ExecStart` executable was checked inside the image. An installed
+console system was then booted under UEFI and queried: `systemctl
+is-system-running` reported `running`, `systemctl --failed` listed no units,
+and DNS through the `systemd-resolved` stub worked. The desktop boot logs from
+the QEMU matrix were reviewed for the same failure patterns; the GNOME libvirt
+and iSCSI units, KDE ABRT units and LXQt multipathd unit all started or stayed
+idle without failing.
+
+The audit found and fixed these image-level problems:
+
+- `bootc-fetch-apply-updates.timer` was enabled by the Fedora base and runs
+  `bootc upgrade --apply`, which can install an update and reboot without the
+  user asking. `finalize.sh` now disables and masks the timer and its service
+  in every variant and fails the build unless `systemctl is-enabled` reports
+  `masked`.
+- `rpm-ostree-countme.timer` was enabled and runs `rpm-ostree countme`, which
+  reports usage to Fedora. The timer and service are now masked for the same
+  privacy reason.
+- `systemd-tmpfiles` tried to create `/usr/local/sbin` on the read-only image
+  root and logged a failure on every boot. The directory is now created at
+  build time.
+- irqbalance is a bare-metal daemon, but Fedora starts it in virtual machines
+  too. It then logged failed thermal initialization and denied IRQ affinity
+  changes. A drop-in sets `ConditionVirtualization=!vm`, so physical machines
+  keep irqbalance and guests skip it.
+- udftools' udev rule runs `pktsetup -d` for every non-rewritable optical disc.
+  No packet-writing mapping exists for an ISO or data disc, so udev logged a
+  failed helper on every boot with a CD-ROM (including an empty QEMU CD-ROM).
+  `udev` replaces a packaged rule only when the file name matches, so
+  `/etc/udev/rules.d/80-pktsetup.rules` overrides udftools'
+  `/usr/lib/udev/rules.d/80-pktsetup.rules`; it skips `pktsetup` for a drive
+  added without media and for media that cannot have a mapping, while keeping
+  cleanup for writable media and removals.
+
+The fixed console image was installed from a local registry in a 4 GiB UEFI
+QEMU guest and booted. `tests/qemu/boot-installed.py` asserted the masked
+units, inactive timers and irqbalance, `/usr/local/sbin`, the udev override
+path, no `pktsetup` failure in the boot journal and zero failed systemd units,
+then printed `ICEBERG-SERVICES-OK`; the standard status, wheel, sudo and boot
+label checks passed too.
+
+Two warnings were left alone because they come from the Fedora base and are
+harmless: `systemd-tmpfiles` cannot `fchmod()` the already read-only `/`, and
+the first boot after installation logs one journald flush denial while the
+persistent journal directory is created. The journal flush succeeds on later
+boots; the audit's second boot had a persistent `system.journal` and no denial.
 
 ## Live ISO
 
@@ -191,6 +244,13 @@ passing unless the command actually completed successfully.
 
 | Date | Check | Command | Result |
 | --- | --- | --- | --- |
+| 2026-12-15 | Static validation | `python3 tests/validate.py` | pass (16 checks; adds masked-service, `/usr/local/sbin`, irqbalance and pktcdvd assertions) |
+| 2026-12-15 | Installer unit tests | `python3 -m unittest discover -s tests` | pass (115 tests; adds the gauge-on-the-terminal regression) |
+| 2026-12-15 | Service inventory | `systemctl list-unit-files`, unit `ExecStart` inspection in all four images | pass; every enabled unit's executable exists; found the bootc auto-update timer, countme timer and tmpfiles warning |
+| 2026-12-15 | Installed console service audit | UEFI boot of `tests/qemu/work/install-console.qcow2`, `systemctl is-system-running`, `systemctl --failed`, `resolvectl query` | pass; `running`, 0 failed units, DNS through the resolved stub; warnings recorded in the service-audit section |
+| 2026-12-15 | Gauge on the published ISO | UEFI QEMU boot of the downloaded `v1.0` asset, real TUI screens driven to confirmation | pass; `Downloading and installing the system image - elapsed 0:05` at 55% and `elapsed 0:15` ten seconds later |
+| 2026-12-16 | Service-fix image build | `podman build --target base ... -t localhost/iceberg-base:service-fix3 .` and `podman build --target console ... -t localhost/iceberg-console:45 .` | pass; `bootc container lint` 13 checks passed (1 pre-existing `/var` tmpfiles warning); container checks show the four timers/services `masked`, `/usr/local/sbin` present, the irqbalance VM drop-in, `/etc/udev/rules.d/80-pktsetup.rules` present (`udevadm verify` success) and no old `60-pktcdvd.rules` |
+| 2026-12-16 | QEMU console staged, 4 GB (rebuilt service-fix image) | `DESKTOP=console REGISTRY=localhost:5000 ISO=output/iceberg-1.0.iso tests/qemu/install-test.sh` (ISO sha256 `236cc849...f2154eb7`, a local pre-service-fix live ISO; the guest installed the rebuilt console image `bfbbd87...945b287c` from the local registry) | pass; boot verification printed `ICEBERG-SERVICES-OK` (masked units, inactive timers and irqbalance, `/usr/local/sbin`, udev override path, no `pktsetup` failure in the boot journal, zero failed units), `ICEBERG-STATUS-OK`, `ICEBERG-WHEEL-OK`, `ICEBERG-SUDO-OK`, `ICEBERG-BOOT-LABEL-OK`; installer peak RSS 26.7 MiB, largest child 223.2 MiB, peak `AnonPages` 275 MiB, min `MemAvailable` 3127 MiB |
 | 2026-12-10 | Static validation | `/usr/bin/python3 tests/validate.py` | pass (15 checks) |
 | 2026-12-11 | Installer unit tests | `python3 -m unittest discover -s tests` | pass (87 tests) |
 | 2026-12-13 | Installer unit tests | `python3 -m unittest discover -s tests` | pass (103 tests; adds gauge-protocol, progress wiring, step-return and confirm-back tests) |
@@ -252,14 +312,22 @@ test, and a staged console 2 GiB QEMU install produced progress messages from
 `ICEBERG-BOOT-LABEL-OK`. That install peaked at 252 MiB `AnonPages` and left at
 least 1295 MiB `MemAvailable`.
 
-The ISO attached to release `v1.0` was built by GitHub Actions from commit
-`3dc5ac6` as sha256
-`e1e6e930ce142ff7080402a07a76cf362bc7d7dc7f5881fe0ca2665eb24beea8`. The
-downloaded asset matched the release digest, and its embedded installer, TUI
-and autotest files match the repository at that commit. It passed the TUI
-auto-start check and a staged console 2 GiB install with boot verification;
-that install peaked at 276 MiB `AnonPages` and left at least 1240 MiB
-`MemAvailable`.
+The current ISO attached to release `v1.0` was built by `Live ISO` run
+`49370735023` from commit `144aac2` as sha256
+`55eafec4a6fb8ebe7ef31fb2545f79489c29389e00cae215f996018664190331` (size
+1,649,510,400 bytes). The downloaded asset matched that digest, and its
+embedded installer, TUI and autotest files match the repository at `144aac2`.
+It fixes the progress gauge: `dialog` draws its interface on stdout unless
+`--stdout` is used, and the installer previously sent stdout to `/dev/null`.
+The published asset was booted under UEFI and the real TUI screens were driven
+through the online direct-install path to the confirmation; the gauge then
+showed `Downloading and installing the system image - elapsed 0:05` at 55% and
+`elapsed 0:15` ten seconds later. That interactive run was stopped when the
+test host restarted, so the full automated install test was not repeated on
+this asset. The earlier end-to-end staged console install and TUI auto-start
+results in the table were recorded on the previous asset
+`e1e6e930...beea8`; they still describe the installer code, not the fixed
+gauge.
 
 Observed live-installer memory in these runs: the Python installer peaked at
 about 27 MiB RSS; the largest child process (skopeo or bootc) peaked between
@@ -279,9 +347,11 @@ exercises the high-memory end without changing the memory bound.
 - The update test stages real deployments and reboots, but it uses a local
   plain-HTTP registry; registry authentication and rate limiting are not
   exercised.
-- The interactive TUI is smoke-tested under QEMU. Its staging step and pure
-  logic are unit-tested against the real dialog wrapper, but the other screens
-  are not driven end to end, so a bad dialog call on an untested screen would
-  only appear at runtime.
+- The interactive TUI is not automatically driven through every screen. One
+  manual QEMU pass on the fixed published ISO covered the online direct-install
+  path from welcome to confirmation and the progress gauge; the staged and
+  offline paths are exercised by the automated installer tests, and the dialog
+  calls have unit tests against the real wrapper. A bad call on an unvisited
+  screen would still only appear at runtime.
 - Secure Boot is validated with OVMF, not with physical firmware. Vendor key
   databases and MOK enrollment are not exercised.
