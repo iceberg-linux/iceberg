@@ -406,6 +406,92 @@ def check_service_defaults() -> None:
             fail("the pktcdvd rule is truncated")
 
 
+def check_website() -> None:
+    """Keep the static landing page accurate and self-contained."""
+    from html.parser import HTMLParser
+
+    site = ROOT / "site"
+    required = (
+        "index.html",
+        "styles.css",
+        "site.js",
+        "assets/iceberg-logo.png",
+        "assets/favicon.png",
+        "assets/iceberg-hero.webp",
+    )
+    for relative in required:
+        if not (site / relative).is_file():
+            fail(f"website file is missing: site/{relative}")
+    if not (site / "index.html").is_file():
+        return
+
+    html = read(site / "index.html")
+
+    class SiteParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.ids: list[str] = []
+            self.hrefs: list[str] = []
+            self.refs: list[str] = []
+            self.copy_targets: list[str] = []
+            self.images_without_alt: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            values = dict(attrs)
+            if values.get("id"):
+                self.ids.append(str(values["id"]))
+            if tag == "a" and values.get("href"):
+                self.hrefs.append(str(values["href"]))
+            if tag == "img":
+                src = str(values.get("src", ""))
+                if "alt" not in values:
+                    self.images_without_alt.append(src)
+                self.refs.append(src)
+            if tag == "script" and values.get("src"):
+                self.refs.append(str(values["src"]))
+            if tag == "link" and values.get("href"):
+                self.refs.append(str(values["href"]))
+            if values.get("data-copy"):
+                self.copy_targets.append(str(values["data-copy"]))
+
+    parser = SiteParser()
+    parser.feed(html)
+    duplicates = sorted({item for item in parser.ids if parser.ids.count(item) > 1})
+    if duplicates:
+        fail(f"site/index.html has duplicate ids: {', '.join(duplicates)}")
+    ids = set(parser.ids)
+    for href in parser.hrefs:
+        if href.startswith("#") and href != "#" and href[1:] not in ids:
+            fail(f"site/index.html links to a missing anchor: {href}")
+    for target in parser.copy_targets:
+        if target not in ids:
+            fail(f"site/index.html copy button targets a missing id: {target}")
+    for image in parser.images_without_alt:
+        fail(f"site/index.html image has no alt text: {image}")
+    for ref in parser.refs:
+        if ref.startswith(("http://", "https://", "data:", "#")):
+            continue
+        if not (site / ref).is_file():
+            fail(f"site/index.html references a missing local file: {ref}")
+
+    # The download card and checksum must track the published ISO record.
+    checksum = re.search(r'<code id="checksum">([0-9a-f]{64})</code>', html)
+    if checksum is None:
+        fail("site/index.html is missing the published SHA-256 checksum")
+    elif checksum.group(1) not in read(ROOT / "docs/testing.md"):
+        fail("site/index.html checksum does not match the published ISO in docs/testing.md")
+    if "/releases/download/v1.0/iceberg-1.0.iso" not in html:
+        fail("site/index.html does not link to the v1.0 ISO release asset")
+
+    # Brand assets are copies; keep them byte-identical to the repository icons.
+    for site_asset, source in (
+        ("assets/iceberg-logo.png", "rootfs/usr/share/icons/hicolor/128x128/apps/iceberg-logo.png"),
+        ("assets/favicon.png", "rootfs/usr/share/icons/hicolor/64x64/apps/iceberg-logo.png"),
+    ):
+        if (site / site_asset).read_bytes() != (ROOT / source).read_bytes():
+            fail(f"site/{site_asset} differs from {source}")
+
+
 def main() -> int:
     checks = [
         check_placeholders,
@@ -424,6 +510,7 @@ def main() -> int:
         check_live_storage,
         check_systemd_units,
         check_service_defaults,
+        check_website,
     ]
     for check in checks:
         check()
