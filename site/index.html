@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
   <title>Iceberg Linux — Atomic Linux built on Fedora bootc</title>
   <meta name="description" content="Download Iceberg Linux 1.0, an atomic, image-based x86_64 Linux distribution built on Fedora bootc with GNOME, KDE Plasma, LXQt and console editions.">
   <meta name="theme-color" content="#1e1e2e">
@@ -13,7 +14,10 @@
   <meta property="og:title" content="Iceberg Linux 1.0">
   <meta property="og:description" content="An atomic, image-based Linux distribution built on Fedora bootc. Choose GNOME, KDE Plasma, LXQt or Console at install time.">
   <meta property="og:url" content="https://iceberg-linux.github.io/iceberg/">
-  <meta property="og:image" content="https://iceberg-linux.github.io/iceberg/assets/iceberg-hero.webp">
+  <meta property="og:image" content="https://iceberg-linux.github.io/iceberg/assets/iceberg-og.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Iceberg Linux wallpaper with a cyan iceberg on a dark background">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="stylesheet" href="styles.css">
   <script src="site.js" defer></script>
@@ -59,7 +63,35 @@
           </ul>
         </div>
         <figure class="hero-visual">
-          <img src="assets/iceberg-hero.webp" width="1600" height="900" alt="Iceberg Linux wallpaper: a cyan and white iceberg on a dark navy background">
+          <div class="preview-shell">
+            <div class="preview-window">
+              <div class="preview-bar" aria-hidden="true">
+                <span class="preview-dots"><span></span><span></span><span></span></span>
+                <span class="preview-title">Iceberg Linux 1.0</span>
+                <span class="preview-tag">x86_64</span>
+              </div>
+              <div class="preview-screen">
+                <img src="assets/iceberg-hero.webp" width="1600" height="900" alt="Iceberg Linux wallpaper: a cyan and white iceberg on a dark navy background">
+              </div>
+            </div>
+            <div class="installer-preview" aria-hidden="true">
+              <div class="installer-title">
+                <span>Edition</span>
+                <span class="installer-tty">tty1</span>
+              </div>
+              <p class="installer-prompt">Choose the Iceberg edition to install.</p>
+              <ul class="installer-list">
+                <li class="is-selected"><span class="radio"></span> GNOME</li>
+                <li><span class="radio"></span> KDE Plasma</li>
+                <li><span class="radio"></span> LXQt</li>
+                <li><span class="radio"></span> Console</li>
+              </ul>
+              <div class="installer-buttons">
+                <span class="is-primary">OK</span>
+                <span>Cancel</span>
+              </div>
+            </div>
+          </div>
         </figure>
       </div>
     </section>
@@ -76,46 +108,53 @@
           <article class="download-card">
             <div class="download-card-top">
               <div>
-                <p class="card-label">Live installer · Hybrid ISO</p>
+                <p class="card-label">Online install</p>
                 <h3>Iceberg Linux 1.0</h3>
-                <p class="muted">Online install — requires a network connection during installation.</p>
               </div>
-              <span class="badge">Latest</span>
+              <span class="badge">v1.0</span>
             </div>
+            <p class="muted">Live installer for x86_64 UEFI machines. Requires a network connection during installation.</p>
 
-            <dl class="file-meta">
-              <div>
-                <dt>Filename</dt>
-                <dd>iceberg-1.0.iso</dd>
-              </div>
-              <div>
-                <dt>Size</dt>
-                <dd>1.54 GiB <span>(1,649,510,400 bytes)</span></dd>
-              </div>
-              <div>
-                <dt>Architecture</dt>
-                <dd>x86_64</dd>
-              </div>
-              <div>
-                <dt>Firmware</dt>
-                <dd>UEFI + Secure Boot</dd>
-              </div>
-            </dl>
-
-            <div class="download-actions">
-              <a class="btn btn-primary btn-large" href="https://github.com/iceberg-linux/iceberg/releases/download/v1.0/iceberg-1.0.iso">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5M4 20h16"/></svg>
-                Download ISO
+            <div class="asset-list">
+              <a class="asset-row" href="https://github.com/iceberg-linux/iceberg/releases/download/v1.0/iceberg-1.0.iso">
+                <span class="asset-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.5"/><path d="M17.5 6.5l-3.5 3.5"/></svg>
+                </span>
+                <span class="asset-name">
+                  <strong>Iceberg Linux 1.0</strong>
+                  <span class="asset-meta"><span class="format">iso</span> Live ISO · x86_64 · 1.54 GiB</span>
+                </span>
+                <span class="asset-action" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/></svg>
+                </span>
               </a>
-              <a class="btn btn-ghost" href="https://github.com/iceberg-linux/iceberg/releases/download/v1.0/iceberg-1.0.iso.sha256">Download SHA-256</a>
+              <a class="asset-row" href="https://github.com/iceberg-linux/iceberg/releases/download/v1.0/iceberg-1.0.iso.sha256">
+                <span class="asset-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>
+                </span>
+                <span class="asset-name">
+                  <strong>SHA-256 checksum</strong>
+                  <span class="asset-meta"><span class="format">sha256</span> iceberg-1.0.iso.sha256 · 82 bytes</span>
+                </span>
+                <span class="asset-action" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/></svg>
+                </span>
+              </a>
             </div>
 
             <p class="card-note">Need to install without a network? <a href="#offline-isos">Build an offline ISO</a> or read the <a href="https://github.com/iceberg-linux/iceberg/releases/tag/v1.0" target="_blank" rel="noopener noreferrer">v1.0 release notes</a>.</p>
           </article>
 
           <aside class="verify-card" aria-labelledby="verify-title">
-            <h3 id="verify-title">Verify your download</h3>
-            <p class="muted">Check the SHA-256 checksum before writing the ISO to a USB stick.</p>
+            <div class="verify-head">
+              <span class="verify-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>
+              </span>
+              <div>
+                <h3 id="verify-title">Verify your download</h3>
+                <p class="muted">Check the SHA-256 checksum before writing the ISO to a USB stick.</p>
+              </div>
+            </div>
 
             <div class="code-box">
               <div class="code-head">
@@ -133,7 +172,7 @@
               <code id="verify-command">sha256sum -c iceberg-1.0.iso.sha256</code>
             </div>
 
-            <p class="card-note">Keep <code>iceberg-1.0.iso</code> and <code>iceberg-1.0.iso.sha256</code> in the same folder. See the <a href="https://github.com/iceberg-linux/iceberg/releases/tag/v1.0" target="_blank" rel="noopener noreferrer">v1.0 release notes</a> for build details.</p>
+            <p class="card-note">Keep both files in the same folder. A valid download prints <code>iceberg-1.0.iso: OK</code>.</p>
           </aside>
         </div>
       </div>
@@ -299,6 +338,24 @@
           <div class="callout">
             <strong>Before you start:</strong> writing the ISO erases the USB stick, and the installer erases the target disk. Select the correct devices.
           </div>
+          <dl class="requirements" aria-label="System requirements">
+            <div>
+              <dt>Firmware</dt>
+              <dd>x86_64 with UEFI · Secure Boot supported</dd>
+            </div>
+            <div>
+              <dt>Disk</dt>
+              <dd>20 GiB minimum · 40 GiB recommended for desktops</dd>
+            </div>
+            <div>
+              <dt>Memory</dt>
+              <dd>4 GB GNOME / KDE · 2 GB LXQt · 1 GB Console</dd>
+            </div>
+            <div>
+              <dt>Network</dt>
+              <dd>Required for the online ISO; offline ISOs install without it</dd>
+            </div>
+          </dl>
           <a class="text-link" href="https://github.com/iceberg-linux/iceberg/blob/master/docs/installation.md" target="_blank" rel="noopener noreferrer">Read the full installation guide <span aria-hidden="true">→</span></a>
         </div>
 

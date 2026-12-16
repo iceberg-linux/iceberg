@@ -418,6 +418,7 @@ def check_website() -> None:
         "assets/iceberg-logo.png",
         "assets/favicon.png",
         "assets/iceberg-hero.webp",
+        "assets/iceberg-og.jpg",
     )
     for relative in required:
         if not (site / relative).is_file():
